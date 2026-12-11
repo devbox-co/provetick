@@ -1,0 +1,28 @@
+{
+  "id": "plugin-ts-validate-ignores-gitkeep",
+  "kind": "ticket-state",
+  "description": "validate --all passes on the layout harness-init writes (.gitkeep in active, archive and evidence).",
+  "fixture": {
+    "files": {
+      "docs/work/active/.gitkeep": "",
+      "docs/work/archive/.gitkeep": "",
+      "docs/work/evidence/.gitkeep": ""
+    }
+  },
+  "steps": [
+    {
+      "args": ["validate", "--all"],
+      "expect_exit": 0,
+      "stdout_contains": ["0 problem(s)"]
+    },
+    {
+      "args": ["create", "T-901", "--title", "Fixture ticket"],
+      "expect_exit": 0
+    },
+    {
+      "args": ["validate", "--all"],
+      "expect_exit": 0,
+      "stdout_contains": ["1 ticket file(s), 0 problem(s)"]
+    }
+  ]
+}

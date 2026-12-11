@@ -1,0 +1,144 @@
+{
+ "minVersion": "0.0.0",
+ "mainBranches": [
+  "main"
+ ],
+ "envFiles": {
+  "local": ".env.local"
+ },
+ "guards": {
+  "hardStops": [
+   {
+    "id": "supabase-cli-prod",
+    "decision": "deny",
+    "pattern": "^(?:(?:npx|bunx)(?:\\s+-\\S+)*\\s+|(?:pnpm|yarn)(?:\\s+(?:dlx|exec))?\\s+|(?:npm|bun)\\s+(?:exec|x)\\s+)?(?:\\S*/)?supabase(?:@\\S+)?(?:\\s+--?[\\w-]+(?:[= ](?!db\\b|functions\\b|secrets\\b)[^\\s-]\\S*)?)*\\s+(?:db\\s+(?:push|reset)|functions\\s+(?:deploy|delete)|secrets\\s+(?:set|unset))\\b",
+    "reason": "`supabase db push|reset`, `functions deploy|delete` and `secrets set|unset` act on the PRODUCTION project; migrations and functions ship through the deploy pipeline from main. Ask the user."
+   },
+   {
+    "id": "edge-money-function",
+    "decision": "ask",
+    "pattern": "(?i)^(?:curl|wget|https?|xh|xhs)\\b.*/functions/v1/(?!get-)[\\w-]*(?:charge|wallet|recharge|stripe|checkout|billing|payment|refund|credit|purchase|subscription|invoice|rebill|seat|top-?up)",
+    "reason": "this request calls an edge function that charges, refunds, tops up or changes a wallet, auto-recharge, seat or subscription: it moves money on PRODUCTION. Ask the owner; only on their explicit instruction, in the test workspace."
+   },
+   {
+    "id": "db-money-rpc",
+    "decision": "ask",
+    "pattern": "(?i)^(?:(?:python[0-9.]*\\s+(?:-\\S+\\s+)*)?\\S*dbq\\.py\\b.*\\srpc\\s+(?:public\\.)?|(?:curl|wget|https?|xh|xhs)\\b.*/rest/v1/rpc/)\\w*(?:charge|wallet|credit|debit|refund|recharge|top_?up|payout)",
+    "reason": "this executes a wallet, credit, charge, refund or recharge database function on PRODUCTION: it moves money or balances. Ask the owner; only on their explicit instruction, in the test workspace."
+   },
+   {
+    "id": "dbq-write-rpc",
+    "decision": "ask",
+    "pattern": "^(?:python[0-9.]*\\s+(?:-\\S+\\s+)*)?\\S*dbq\\.py\\b.*\\s--allow-(?:write|unlisted)-rpc\\b",
+    "reason": "dbq.py with --allow-write-rpc/--allow-unlisted-rpc EXECUTES a database function on PRODUCTION. Only on the user's explicit instruction, in the test workspace."
+   },
+   {
+    "id": "ui-check-write",
+    "decision": "ask",
+    "pattern": "^(?:node\\s+(?:-\\S+\\s+)*)?\\S*ui-check(?:/check\\.mjs)?\\s.*--allow-write\\b",
+    "reason": "ui-check with --allow-write writes through the PRODUCTION backend. Only for a scenario that declares writes, in the test workspace."
+   },
+   {
+    "id": "mail-seed-write",
+    "decision": "ask",
+    "pattern": "^(?:python[0-9.]*\\s+(?:-\\S+\\s+)*)?\\S*mail-seed\\.py\\b.*\\s--write\\b",
+    "reason": "mail-seed.py --write writes migration files; use --check or --split first."
+   },
+   {
+    "id": "mail-smoke",
+    "decision": "ask",
+    "pattern": "^(?:python[0-9.]*\\s+(?:-\\S+\\s+)*)?\\S*mail-smoke\\.py(?!(?:\\s+(?:-h|--help))*$)\\s+\\S",
+    "reason": "mail-smoke.py has no dry run; it calls the deployed PRODUCTION mail-service function."
+   },
+   {
+    "id": "supabase-curl-write",
+    "decision": "ask",
+    "pattern": "^curl\\b(?=.*\\$\\{?[A-Za-z_]*SUPABASE)(?=.*(?:\\s-[A-Za-z]*X\\s*(?:POST|PUT|PATCH|DELETE)\\b|\\s--request[=\\s](?:POST|PUT|PATCH|DELETE)\\b|\\s(?:-[A-Za-z]*[dFT]|--data(?:-\\w+)?|--json|--form(?:-string)?|--upload-file)(?:\\s|=)))",
+    "reason": "this curl sends a write to a Supabase URL, i.e. PRODUCTION. Confirm the user asked for it."
+   },
+   {
+    "id": "grant-check-env-override",
+    "match": "raw",
+    "decision": "deny",
+    "pattern": "\\A(?=[\\s\\S]*?grant-check\\.py)[\\s\\S]*?(?:\\A|[;&|(\\n`]|\\$\\()\\s*(?:(?:sudo|command|exec|nohup|time|nice)\\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=|(?:\\S*/)?env\\b|export\\s+(?:-\\w+\\s+)*(?:LD_PRELOAD|LD_LIBRARY_PATH|DYLD_\\w*|PYTHON\\w*|PATH|HOME)=)",
+    "reason": "this command sets a variable (VAR=, env, export of LD_PRELOAD, DYLD_*, PYTHON*, PATH or HOME) in the same command that runs scripts/tools/grant-check.py, which could point the tool at another session, home, interpreter or library. Run grant-check.py on its own, with no overrides."
+   },
+   {
+    "id": "session-id-override",
+    "match": "raw",
+    "decision": "deny",
+    "pattern": "CLAUDE_CODE_SESSION_ID['\\\"\\]]*\\s*=(?!=)",
+    "reason": "setting CLAUDE_CODE_SESSION_ID borrows another session's identity (and its grants). Never set it; each session has its own."
+   },
+   {
+    "id": "store-cli",
+    "kind": "cli",
+    "program": [
+     "storecli"
+    ],
+    "readOnly": [
+     "list",
+     "status"
+    ],
+    "decision": "ask",
+    "subagentDecision": "deny",
+    "reason": "storecli publishes a build to the app store; ask the owner."
+   }
+  ],
+  "protectedPaths": [
+   {
+    "id": "cli-grants",
+    "glob": "~/.config/example-app/cli-grants/**",
+    "decision": "deny",
+    "reason": "CLI grants are written only by scripts/tools/grant-check.py after the owner approves; a grant written by hand, by a shell command or through a symlink would forge that approval."
+   },
+   {
+    "id": "cli-grant-key",
+    "glob": "~/.config/example-app/cli-grant.key",
+    "decision": "deny",
+    "read": true,
+    "reason": "the CLI grant signing key: whoever reads it can sign a grant, so no tool and no command may read, copy, link or change it."
+   },
+   {
+    "id": "env-files",
+    "glob": ".env*",
+    "decision": "deny",
+    "read": true,
+    "reason": "env files hold secrets: no tool or command reads, copies or sends them."
+   },
+   {
+    "id": "ssh-key",
+    "glob": "~/.ssh/id_ed25519",
+    "decision": "deny",
+    "read": true,
+    "reason": "the SSH private key never leaves the machine and is never read by an agent."
+   },
+   {
+    "id": "signing-keys",
+    "glob": "keys/**",
+    "decision": "ask",
+    "subagentDecision": "deny",
+    "reason": "signing keys: changing them breaks releases."
+   },
+   {
+    "id": "golden-data",
+    "glob": "golden/**",
+    "read": true,
+    "write": false,
+    "decision": "deny",
+    "reason": "customer sample data: tools may regenerate it but never read it."
+   }
+  ],
+  "prodHosts": [
+   "supabase.co"
+  ],
+  "installAllow": [],
+  "dbHostsAllow": [
+   "db.staging.example.com"
+  ],
+  "expandPackageScripts": true
+ },
+ "docs": {
+  "baselineFile": "docs/.docs-baseline"
+ }
+}

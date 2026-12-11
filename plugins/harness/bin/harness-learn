@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""harness-learn: record, find and triage lessons, and show the harness error log.
+
+    harness-learn add --scope project|shared --title T --body-file F [--ticket T-n] [--slug S]
+    harness-learn search WORD... [--budget N] [--all] [--json]
+    harness-learn show ID [--json]
+    harness-learn list [--json]
+    harness-learn triage [--days N] [--json]
+    harness-learn retire ID --reason R [--yes]
+    harness-learn promote ID --to WHERE [--yes]
+    harness-learn supersede ID --by NEW_ID [--yes]
+    harness-learn scan [--shared] [--title T] --body-file F [--out FILE]
+    harness-learn errors [--limit N]
+
+add       writes L-<YYYYMMDD>-<slug>.md with frontmatter (id, title, status, scope, ticket, created).
+          project: into the profile's paths.lessons. shared: into CLAUDE_PLUGIN_DATA/outbox/, plus
+          the cleaned body (<id>.feedback.md) and the `harness-report feedback` line that queues it.
+          Before anything is written: <private>...</private> blocks are removed (never stored), then
+          the title and body are scanned. Refused (type and line printed, never the value): a
+          secret-shaped value, an email address, phone number, IP address, home-directory path,
+          card or account number; for shared, also a word from the profile's feedback.denyWords.
+          An existing file is never overwritten.
+          Profile lessons.format "bullets" (project scope only; default "frontmatter") writes the
+          bullets shape instead: `# <id> — <title>`, then one `- **Field:** value` line per
+          brain.lessonRequiredFields (ID, Date and Status OPEN filled in; Ticket from --ticket;
+          Classification UNTRIAGED from brain.classificationFrom), then the rest of the body. The
+          body gives the other fields as `- **Field:** value` lines or `**Field.** text`
+          paragraphs; a required field with no value is refused (exit 1) with the lines to add.
+search    index first: one line per lesson (id | title | source, score) and a one-line summary,
+          best first, until the recall budget (profile lessons.recallBudget, default 2000
+          characters; --budget) is spent; then "N more". Every word must appear (any case).
+          Superseded and retired lessons are left out unless --all. Shown hits get last_used.
+show      the full text of one lesson (id or a unique prefix), its status and links.
+list      project lessons plus the plugin's lessons/ folder (frontmatter or "# L-x — Title" style).
+triage    project lessons to look at: open and unused for --days (profile lessons.staleDays,
+          default 90; the created date counts when never used), pairs that look like the same
+          problem (title words, the whole text as TF-IDF over normalized words, and shared
+          three-word phrases; the closest matching lines are shown), and broken supersede links;
+          each with a suggested command. Writes nothing: merging is your call.
+retire / promote / supersede
+          change a project lesson's status (open, promoted, superseded, retired) in its file:
+          bullets lessons get `- **Status:** RETIRED — reason (date)` / `PROMOTED → where (date)` /
+          `SUPERSEDED → id (date)` and `- **Superseded by:**` / `- **Supersedes:**`; frontmatter
+          lessons get status, status_note, superseded_by and supersedes keys. supersede writes both
+          lessons. Dry run by default (prints the diff); --yes writes, then regenerates the lessons
+          index when the project has one. The plugin's own lessons are read-only here.
+scan      the add scan on any text (feedback, an issue draft): exit 1 with findings; --out writes
+          the text with <private> blocks removed when it is clean.
+errors    the recent lines of CLAUDE_PLUGIN_DATA/errors.jsonl, for /harness:report.
+last_used lives in CLAUDE_PLUGIN_DATA/lessons/usage.json (per project, per machine), never in the
+lesson files: a search from a read-only agent must not change tracked files.
+Stats (harness_lib.stats, switch `stats`): `lesson` added (its scope) on add, and one search_hit
+(the top hit's scope) per search that finds something.
+Exit: 0 ok, 1 refused / nothing found, 2 usage.
+"""
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))  # noqa: E401,E702
+
+import argparse  # noqa: E402
+import datetime  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import shlex  # noqa: E402
+
+from harness_lib import hookio as io, brain, errors, lessons as L, stats, sandbox  # noqa: E402
+
+SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+# ---------------------------------------------------------------- helpers
+def slugify(text):
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    slug = slug[:60].rstrip("-")
+    return slug or "lesson"
+
+
+def yaml_str(text):
+    return json.dumps(" ".join(str(text).split()))
+
+
+def outbox_dir():
+    return os.path.join(errors.data_dir(), "outbox")
+
+
+def project_outbox(root):
+    """Where a shared lesson waits when the plugin data folder cannot be written (Claude Code's
+    sandbox writes the project only): <root>/.harness/lesson-outbox (git-ignored)."""
+    return os.path.join(root, ".harness", "lesson-outbox")
+
+
+def write_project_outbox(target_dir, files):
+    """Write {name: text} into a project outbox folder (0700, `*` .gitignore); an existing name is
+    never overwritten (FileExistsError)."""
+    os.makedirs(target_dir, mode=0o700, exist_ok=True)
+    ignore = os.path.join(target_dir, ".gitignore")
+    if not os.path.exists(ignore):
+        with open(ignore, "w", encoding="utf-8") as fh:
+            fh.write("*\n")
+    for name, text in files:
+        with open(os.path.join(target_dir, name), "x", encoding="utf-8") as fh:
+            fh.write(text)
+
+
+def upstream_repo():
+    """owner/repo for shared lessons: HARNESS_UPSTREAM_REPO, else plugin.json repository/homepage."""
+    env = os.environ.get("HARNESS_UPSTREAM_REPO", "").strip()
+    if env:
+        return env, "HARNESS_UPSTREAM_REPO"
+    try:
+        with open(os.path.join(io.PLUGIN_ROOT, ".claude-plugin", "plugin.json"), encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return None, "no .claude-plugin/plugin.json"
+    for key in ("repository", "homepage"):
+        val = meta.get(key)
+        if isinstance(val, dict):
+            val = val.get("url")
+        m = re.search(r"github\.com[/:]([\w.-]+/[\w.-]+?)(?:\.git)?/?(?:[#?].*)?$", io.s(val))
+        if m:
+            return m.group(1), "plugin.json %s" % key
+    return None, "plugin.json has no GitHub repository or homepage"
+
+
+def rel(path, root):
+    r = io.rel_to_root(os.path.realpath(path), root)
+    return r if r is not None else path
+
+
+def read_body(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError as exc:
+        print("harness-learn: cannot read --body-file (%s)" % exc.__class__.__name__, file=sys.stderr)
+        return None
+
+
+def clean_and_scan(title, body, root, shared, what="lesson"):
+    """(title, body) with <private> blocks removed, or None after printing the findings (where
+    and type only, never the value)."""
+    title, nt, bad_t = L.strip_private(title)
+    body, nb, bad_b = L.strip_private(body)
+    if bad_t or bad_b:
+        print("harness-learn: refused: the %s has %s. Close it as <private>...</private> or remove "
+              "it." % (what, bad_t or bad_b), file=sys.stderr)
+        return None
+    title = " ".join(title.split())
+    found = L.scan([("title", title), ("body", body)], root=root, shared=shared)
+    if found:
+        for f in found[:20]:
+            print("  " + f, file=sys.stderr)
+        print("harness-learn: refused: the %s holds a secret, personal data or a private name (%s). "
+              "Remove it (refer to a key by its name in .env.local, wrap private notes in "
+              "<private>...</private>) and try again." % (what, ", ".join(found[:10])), file=sys.stderr)
+        return None
+    if nt + nb:
+        print("removed %d <private> block(s); they are not stored" % (nt + nb))
+    return title, body
+
+
+def project_rows(root):
+    return [r for r in L.load_all(root) if r["source"] == "project"]
+
+
+def reindex(root):
+    """Regenerate the brain lessons index when this project has one for the same folder."""
+    try:
+        cfg = brain.settings(root)
+    except Exception:
+        return
+    idx = cfg["paths"].get("lessonsIndex")
+    same = os.path.realpath(os.path.join(root, cfg["paths"].get("lessons") or "")) == \
+        os.path.realpath(L.lessons_dir(root))
+    if idx and same and os.path.isfile(os.path.join(root, idx)):
+        relp, changed = brain.write_index(root, cfg)
+        if changed:
+            print("regenerated %s" % relp)
+
+
+def bullets_or_refuse(root, lid, title, day, body, ticket):
+    """The bullets-shape lesson text (profile lessons.format "bullets"), or None after printing
+    the `- **Field:** ...` lines the body still needs."""
+    b = brain.settings(root)["brain"]
+    since = str(b.get("classificationFrom") or "")
+    text, missing, dropped = L.bullets_text(lid, title, day.isoformat(), body, b.get("lessonRequiredFields") or [],
+                                   ticket=ticket or "", classify=bool(since) and day.isoformat() >= since)
+    if missing:
+        print("harness-learn: refused: profile lessons.format is bullets and the body has no value for %d "
+              "required field(s) (brain.lessonRequiredFields). Add these lines to the body file (or start a "
+              "paragraph with **Field.**), then add again:" % len(missing), file=sys.stderr)
+        for name in missing:
+            print("- **%s:** <text>" % name, file=sys.stderr)
+    elif dropped:
+        print("harness-learn: not kept from the body: %s (ID, Date and Status are filled in; a field "
+              "appears once)" % ", ".join(dropped), file=sys.stderr)
+    return text
+
+
+# ---------------------------------------------------------------- commands
+def cmd_add(a, root):
+    if a.ticket and not re.match(r"^[A-Za-z]+-[\w-]+$", a.ticket):
+        print("harness-learn: --ticket must look like T-12", file=sys.stderr)
+        return 2
+    slug = a.slug or slugify(L.strip_private(a.title)[0])
+    if not SLUG_RE.match(slug) or len(slug) > 60:
+        print("harness-learn: slug must be lowercase words joined by hyphens (at most 60)", file=sys.stderr)
+        return 2
+    body = read_body(a.body_file)
+    if body is None:
+        return 2
+    got = clean_and_scan(a.title, body, root, a.scope == "shared")
+    if got is None:
+        return 1
+    title, body = got
+    if not title:
+        print("harness-learn: the title is empty", file=sys.stderr)
+        return 2
+    if a.date:
+        try:
+            day = datetime.date.fromisoformat(a.date)
+        except ValueError:
+            print("harness-learn: --date must be YYYY-MM-DD", file=sys.stderr)
+            return 2
+    else:
+        day = datetime.date.today()
+    lid = "L-%s-%s" % (day.strftime("%Y%m%d"), slug)
+    body = body.lstrip("\n")
+    fmt, note = L.lesson_format(root) if a.scope == "project" else ("frontmatter", None)
+    if note:
+        print("harness-learn: %s" % note, file=sys.stderr)
+    if fmt == "bullets":
+        text = bullets_or_refuse(root, lid, title, day, body, a.ticket)
+        if text is None:
+            return 1
+    else:
+        text = ("---\nid: %s\ntitle: %s\nstatus: open\nscope: %s\nticket: %s\ncreated: %s\n---\n\n# %s\n\n%s"
+                % (lid, yaml_str(title), a.scope, a.ticket or "", day.isoformat(), title,
+                   body if body.endswith("\n") else body + "\n"))
+    target_dir = L.lessons_dir(root) if a.scope == "project" else outbox_dir()
+    path = os.path.join(target_dir, lid + ".md")
+    similar = []
+    q = L.words(title + " " + slug.replace("-", " "))
+    for e in L.load_all(root):
+        n = len(q & L.words(e["title"]))
+        if n >= 2:
+            similar.append((-n, e["id"], e["title"]))
+    fb_text = body if body.endswith("\n") else body + "\n"
+    queued = False
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        with open(path, "x", encoding="utf-8") as fh:
+            fh.write(text)
+    except FileExistsError:
+        print("harness-learn: %s already exists; choose another --slug" % rel(path, root), file=sys.stderr)
+        return 1
+    except OSError as exc:
+        if a.scope != "shared" or sandbox.write_denied_text("harness-learn", exc) is None:
+            raise
+        # the sandbox (or permissions) blocks the plugin data folder: queue it in the project instead
+        target_dir = project_outbox(root)
+        path = os.path.join(target_dir, lid + ".md")
+        try:
+            write_project_outbox(target_dir, [(lid + ".md", text), (lid + ".feedback.md", fb_text)])
+        except FileExistsError:
+            print("harness-learn: %s already exists; choose another --slug" % rel(path, root), file=sys.stderr)
+            return 1
+        except OSError as exc2:
+            print("harness-learn: cannot save the shared lesson: neither the plugin data folder nor %s is "
+                  "writable (%s). If Claude Code's sandbox is on, add the plugin data folder %s to "
+                  "sandbox.filesystem.allowWrite in ~/.claude/settings.json, or run the command in your "
+                  "own terminal." % (target_dir, exc2.__class__.__name__, errors.data_dir()), file=sys.stderr)
+            return 1
+        queued = True
+        print("harness-learn: cannot write the plugin data folder (%s; Claude Code's sandbox blocks it), so "
+              "the shared lesson is queued in the project: %s" % (exc.__class__.__name__, rel(path, root)))
+    print("created %s" % rel(path, root))
+    stats.record("lesson", root=root, event="added", scope=a.scope)
+    if similar:
+        print("Similar lessons (add a note there instead, or `harness-learn supersede <old> --by %s`):" % lid)
+        for _, i, t in sorted(similar)[:5]:
+            print("  %s  %s" % (i, t))
+    if a.scope == "shared":
+        fb = os.path.join(target_dir, lid + ".feedback.md")
+        if not queued:
+            L.write_text(fb, fb_text)
+        repo, why = upstream_repo()
+        print("")
+        print("Shared lesson saved to the %s (cleaned body: %s). Read it once more (it leaves "
+              "this machine), then queue it for the plugin repo with:"
+              % ("project queue %s (the plugin data folder was not writable); to move it into the plugin "
+                 "data folder run harness-learn again outside the sandbox" % rel(target_dir, root)
+                 if queued else "outbox", fb))
+        print("  harness-report feedback --kind lesson --title %s --body-file %s --yes"
+              % (shlex.quote(title), shlex.quote(fb)))
+        print("or, without the queue:")
+        print("  gh issue create --repo %s --title %s --body-file %s"
+              % (repo or "<OWNER/REPO>", shlex.quote("Lesson: " + title), shlex.quote(path)))
+        if not repo:
+            print("(repo unknown: %s; set HARNESS_UPSTREAM_REPO=owner/repo)" % why)
+    return 0
+
+
+def cmd_scan(a, root):
+    body = read_body(a.body_file)
+    if body is None:
+        return 2
+    got = clean_and_scan(a.title or "", body, root, a.shared, what="text")
+    if got is None:
+        return 1
+    if a.out:
+        L.write_text(a.out, got[1])
+        print("clean; wrote %s" % a.out)
+    else:
+        print("clean")
+    return 0
+
+
+def row_json(r, root):
+    return {"id": r["id"], "title": r["title"], "scope": r.get("scope", ""), "ticket": r.get("ticket", ""),
+            "created": r.get("created", ""), "source": r["source"], "path": rel(r["path"], root),
+            "status": r["status"], "last_used": r.get("last_used", ""), "summary": r["summary"],
+            "supersedes": r["supersedes"], "superseded_by": r["superseded_by"]}
+
+
+def cmd_list(a, root):
+    rows = L.load_all(root)
+    if a.json:
+        print(json.dumps([row_json(r, root) for r in rows], indent=2))
+        return 0
+    if not rows:
+        print("no lessons (project: %s, plugin: %s)" % (rel(L.lessons_dir(root), root), L.plugin_lessons_dir()))
+        return 0
+    for r in rows:
+        print("%s | %s | %s%s" % (r["id"], r["title"] or "(no title)", r["source"],
+                                  "" if r["status"] == "open" else " | " + r["status"]))
+    print("lessons: %d (project %d, plugin %d)" % (
+        len(rows), sum(r["source"] == "project" for r in rows), sum(r["source"] == "plugin" for r in rows)))
+    return 0
+
+
+def cmd_search(a, root):
+    terms = [w.lower() for w in a.words if w.strip()]
+    if not terms:
+        print("harness-learn: search needs at least one word", file=sys.stderr)
+        return 2
+    hits = L.search(L.load_all(root), terms, include_hidden=a.all)
+    if hits:
+        top = hits[0][1]
+        scope = top.get("scope") if top.get("scope") in ("project", "shared") else (
+            "project" if top.get("source") == "project" else "shared")
+        stats.record("lesson", root=root, event="search_hit", scope=scope)
+    if a.json:
+        print(json.dumps([dict(row_json(r, root), score=sc) for sc, r in hits], indent=2))
+        L.mark_used(root, [r["id"] for _, r in hits])
+        return 0 if hits else 1
+    if not hits:
+        print("no lessons match: %s" % " ".join(terms))
+        return 1
+    budget = a.budget if a.budget and a.budget > 0 else L.setting(root, "recallBudget", L.DEFAULT_RECALL_BUDGET)
+    lines, shown, rest = L.fit(hits, budget)
+    for line in lines:
+        print(line)
+    if rest:
+        print("... %d more match (narrow the words, or --budget N)" % rest)
+    print("full text: harness-learn show <id>")
+    L.mark_used(root, [r["id"] for r in shown])
+    return 0
+
+
+def cmd_show(a, root):
+    r, why = L.find(L.load_all(root), a.id)
+    if r is None:
+        print("harness-learn: %s" % why, file=sys.stderr)
+        return 1
+    L.mark_used(root, [r["id"]])
+    if a.json:
+        print(json.dumps(dict(row_json(r, root), text=r["text"]), indent=2))
+        return 0
+    links = []
+    if r["supersedes"]:
+        links.append("supersedes " + ", ".join(r["supersedes"]))
+    if r["superseded_by"]:
+        links.append("superseded by " + ", ".join(r["superseded_by"]))
+    print("%s | %s | %s | %s%s" % (r["id"], r["source"], r["status"], rel(r["path"], root),
+                                   (" | " + "; ".join(links)) if links else ""))
+    print("")
+    print(r["text"].rstrip("\n"))
+    return 0
+
+
+def cmd_triage(a, root):
+    rows = L.load_all(root)
+    days = a.days if a.days and a.days > 0 else L.setting(root, "staleDays", L.DEFAULT_STALE_DAYS)
+    res = L.triage(rows, days)
+    proj = [r for r in rows if r["source"] == "project"]
+    counts = {s: sum(r["status"] == s for r in proj) for s in L.STATUSES}
+    try:
+        cap = brain.settings(root)["brain"].get("openLessonCap", 25)
+    except Exception:
+        cap = None
+    if a.json:
+        print(json.dumps(dict(res, days=days, counts=counts, openCap=cap), indent=2))
+        return 0
+    print("project lessons: %d (open %d%s, promoted %d, superseded %d, retired %d)" % (
+        len(proj), counts["open"], ", cap %d" % cap if cap else "", counts["promoted"],
+        counts["superseded"], counts["retired"]))
+    print("")
+    print("Stale (open, unused %d+ days): %d" % (days, len(res["stale"])))
+    for s in res["stale"]:
+        print("  %s | %s" % (s["id"], s["title"]))
+        print("    -> " + s["action"])
+    print("Look like the same problem: %d" % len(res["duplicates"]))
+    for d in res["duplicates"]:
+        print("  %s ~ %s (similarity %.2f: title %.2f, text %.2f, shared phrases %.2f)" % (
+            d["ids"][0], d["ids"][1], d["similarity"], d["title_similarity"], d["text_similarity"],
+            d["phrase_overlap"]))
+        for la, lb in d["matching_lines"]:
+            print("    %s: %s" % (d["ids"][0], la))
+            print("    %s: %s" % (d["ids"][1], lb))
+        print("    -> " + d["action"])
+    if res["broken"]:
+        print("Broken links: %d" % len(res["broken"]))
+        for b in res["broken"]:
+            print("  %s: %s" % (b["id"], b["problem"]))
+    print("")
+    print("Nothing was changed. Each command is a dry run until you add --yes.")
+    return 0
+
+
+def _one_line(text, what):
+    text = " ".join((text or "").split())
+    if not text or len(text) > 200:
+        print("harness-learn: %s must be 1..200 characters" % what, file=sys.stderr)
+        return None
+    found = L.scan([(what, text)], root=None)
+    if found:
+        print("harness-learn: refused: %s holds %s" % (what, ", ".join(found)), file=sys.stderr)
+        return None
+    return text
+
+
+def _apply(changes, root, yes):
+    """changes: [(row, new text)]. Prints the diffs; writes them with yes."""
+    for r, new in changes:
+        sys.stdout.write(L.diff(r["text"], new, rel(r["path"], root)))
+    if not yes:
+        print("dry run: nothing written. Add --yes to write.")
+        return 0
+    for r, new in changes:
+        L.write_text(r["path"], new)
+        print("updated %s" % rel(r["path"], root))
+    reindex(root)
+    return 0
+
+
+def _target(rows, lid):
+    r, why = L.find(rows, lid)
+    if r is None:
+        print("harness-learn: %s" % why, file=sys.stderr)
+        return None
+    if r["source"] != "project":
+        print("harness-learn: %s is one of the plugin's own lessons; report it with "
+              "/harness:report" % r["id"], file=sys.stderr)
+        return None
+    return r
+
+
+def cmd_status(a, root):
+    rows = L.load_all(root)
+    r = _target(rows, a.id)
+    if r is None:
+        return 1
+    day = datetime.date.today().isoformat()
+    if a.cmd == "supersede":
+        new = _target(rows, a.by)
+        if new is None:
+            return 1
+        if new["id"] == r["id"]:
+            print("harness-learn: a lesson cannot supersede itself", file=sys.stderr)
+            return 2
+        if new["status"] in L.HIDDEN:
+            print("harness-learn: %s is %s; supersede with a live lesson" % (new["id"], new["status"]),
+                  file=sys.stderr)
+            return 1
+        if r["status"] == "superseded" and new["id"] in r["superseded_by"]:
+            print("harness-learn: %s is already superseded by %s" % (r["id"], new["id"]))
+            return 0
+        sup = list(dict.fromkeys(new["supersedes"] + [r["id"]]))
+        return _apply([(r, L.set_status(r, "superseded", new["id"], day, {"superseded_by": [new["id"]]})),
+                       (new, L.set_status(new, "", "", day, {"supersedes": sup}))], root, a.yes)
+    status = "retired" if a.cmd == "retire" else "promoted"
+    note = _one_line(a.reason if a.cmd == "retire" else a.to, "--reason" if a.cmd == "retire" else "--to")
+    if note is None:
+        return 2
+    if r["status"] == status:
+        print("harness-learn: %s is already %s" % (r["id"], status))
+        return 0
+    return _apply([(r, L.set_status(r, status, note, day))], root, a.yes)
+
+
+def cmd_errors(a, root):
+    rows = errors.recent(a.limit)
+    if not rows:
+        print("no harness errors logged (%s)" % errors.log_path())
+        return 0
+    for r in rows:
+        print("%s  %s  %s  %s" % (r.get("at", "?"), r.get("component", "?"), r.get("error", "?"),
+                                  r.get("where", "")))
+    print("%d recent error(s) in %s. File them with /harness:report." % (len(rows), errors.log_path()))
+    return 0
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="harness-learn", description="Record, find and triage lessons.")
+    ap.add_argument("--root", default=None, help="project root (default: the current project)")
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("add", help="write a lesson (scanned first)")
+    p.add_argument("--scope", choices=("project", "shared"), required=True)
+    p.add_argument("--title", required=True)
+    p.add_argument("--body-file", required=True)
+    p.add_argument("--ticket", default="")
+    p.add_argument("--slug", default=None)
+    p.add_argument("--date", default=None, help=argparse.SUPPRESS)
+    p = sub.add_parser("list", help="every lesson")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("search", help="index-first recall, capped by the recall budget")
+    p.add_argument("words", nargs="+")
+    p.add_argument("--budget", type=int, default=0, help="characters (default: profile lessons.recallBudget, 2000)")
+    p.add_argument("--all", action="store_true", help="include superseded and retired lessons")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("show", help="one lesson in full")
+    p.add_argument("id")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("triage", help="stale and duplicate-looking lessons (writes nothing)")
+    p.add_argument("--days", type=int, default=0, help="unused this long counts as stale (default 90)")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("retire", help="status retired (dry run unless --yes)")
+    p.add_argument("id")
+    p.add_argument("--reason", required=True)
+    p.add_argument("--yes", action="store_true")
+    p = sub.add_parser("promote", help="status promoted into a rule, check or doc (dry run unless --yes)")
+    p.add_argument("id")
+    p.add_argument("--to", required=True, help="where the rule now lives (a doc section, a check)")
+    p.add_argument("--yes", action="store_true")
+    p = sub.add_parser("supersede", help="ID is replaced by --by (dry run unless --yes)")
+    p.add_argument("id")
+    p.add_argument("--by", required=True)
+    p.add_argument("--yes", action="store_true")
+    p = sub.add_parser("scan", help="the add scan on any text")
+    p.add_argument("--body-file", required=True)
+    p.add_argument("--title", default="")
+    p.add_argument("--shared", action="store_true", help="also check feedback.denyWords")
+    p.add_argument("--out", default=None, help="write the text without <private> blocks when clean")
+    p = sub.add_parser("errors", help="recent harness errors")
+    p.add_argument("--limit", type=int, default=20)
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
+    a = ap.parse_args(argv)
+    if not a.cmd:
+        ap.print_usage(sys.stderr)
+        return 2
+    root = os.path.realpath(a.root) if a.root else io.project_root()
+    return {"add": cmd_add, "list": cmd_list, "search": cmd_search, "show": cmd_show,
+            "triage": cmd_triage, "retire": cmd_status, "promote": cmd_status, "supersede": cmd_status,
+            "scan": cmd_scan, "errors": cmd_errors}[a.cmd](a, root)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:  # logged for /harness:report, never with input or values
+        errors.record("harness-learn", exc)
+        print("harness-learn crashed (%s); logged for /harness:report" % exc.__class__.__name__,
+              file=sys.stderr)
+        sys.exit(1)

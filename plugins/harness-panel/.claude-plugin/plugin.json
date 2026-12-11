@@ -1,0 +1,14 @@
+{
+  "name": "harness-panel",
+  "version": "0.1.3",
+  "description": "A pane beside the chat to watch and steer the harness plugin: switches, your tickets, hook errors and lessons.",
+  "types": "./types/index.d.ts",
+  "metadata": {
+    "standalone": true
+  },
+  "author": {
+    "name": "devbox-co"
+  },
+  "repository": "https://github.com/devbox-co/provetick",
+  "license": "MIT"
+}

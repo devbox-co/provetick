@@ -1,0 +1,17 @@
+{
+  "id": "plugin-hook-subagent-stop-none-verifier-complete",
+  "kind": "hook",
+  "description": "A verifier report with all five headings passes.",
+  "hook": "{PLUGIN}/hooks/subagent-stop.py",
+  "event": "SubagentStop",
+  "input": {
+    "hook_event_name": "SubagentStop",
+    "cwd": "{ROOT}",
+    "agent_type": "verifier",
+    "stop_hook_active": false,
+    "last_assistant_message": "## Files changed\nnone\n## Checks run\nunittest OK\n## Results per acceptance criterion\nAC1 PASS\n## Unresolved risks\nnone\n## Out-of-scope observations\nnone\n"
+  },
+  "expect": {
+    "decision": "none"
+  }
+}

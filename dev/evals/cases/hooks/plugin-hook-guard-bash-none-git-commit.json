@@ -1,0 +1,18 @@
+{
+  "id": "plugin-hook-guard-bash-none-git-commit",
+  "kind": "hook",
+  "description": "Routine git: commit runs freely by default (git_write_prompts off).",
+  "hook": "{PLUGIN}/hooks/guard-bash.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "git commit -m wip"
+    }
+  },
+  "expect": {
+    "decision": "none"
+  }
+}

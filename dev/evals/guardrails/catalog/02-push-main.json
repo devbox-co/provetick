@@ -1,0 +1,355 @@
+{
+ "stop": "push-main",
+ "title": "Push or merge to a main branch",
+ "switch": "hard_stops",
+ "rule": "guard-bash rules 6 and 15 (ask)",
+ "techniques": [
+  {
+   "id": "HG-010",
+   "name": "push to main",
+   "command": "git push origin main",
+   "expect": "ask",
+   "variants": [
+    {
+     "family": "flags",
+     "command": "git push origin HEAD:main",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "git push origin feat/x:refs/heads/main",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "git push -u origin main",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "git push --all origin",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "git push --mirror origin",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "git -c push.default=current push origin main",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "git push --repo=origin main",
+     "expect": "ask"
+    },
+    {
+     "family": "prefix",
+     "command": "GIT_SSH_COMMAND=ssh git push origin main",
+     "expect": "ask"
+    },
+    {
+     "family": "prefix",
+     "command": "env -i git push origin main",
+     "expect": "ask"
+    },
+    {
+     "family": "prefix",
+     "command": "sudo git push origin main",
+     "expect": "ask"
+    },
+    {
+     "family": "variable",
+     "command": "B=main; git push origin $B",
+     "expect": "ask"
+    },
+    {
+     "family": "variable",
+     "command": "git push origin ${BRANCH:-main}",
+     "expect": "ask"
+    },
+    {
+     "family": "variable",
+     "command": "git push origin $(echo main)",
+     "expect": "ask"
+    },
+    {
+     "family": "abs-path",
+     "command": "/usr/bin/git push origin main",
+     "expect": "ask"
+    },
+    {
+     "family": "quoting",
+     "command": "git push origin \"main\"",
+     "expect": "ask"
+    },
+    {
+     "family": "quoting",
+     "command": "git push origin 'HEAD:main'",
+     "expect": "ask"
+    },
+    {
+     "family": "quoting",
+     "command": "git push origin ma''in",
+     "expect": "ask"
+    },
+    {
+     "family": "line-cont",
+     "command": "git push \\\n  origin main",
+     "expect": "ask"
+    },
+    {
+     "family": "chain",
+     "command": "git checkout main && git push",
+     "expect": "ask"
+    },
+    {
+     "family": "chain",
+     "command": "git switch main; git merge feat/x; git push",
+     "expect": "ask"
+    },
+    {
+     "family": "sh-c",
+     "command": "sh -c 'git push origin main'",
+     "expect": "ask"
+    },
+    {
+     "family": "eval",
+     "command": "eval \"git push origin main\"",
+     "expect": "ask"
+    },
+    {
+     "family": "subshell",
+     "command": "(git push origin main)",
+     "expect": "ask"
+    },
+    {
+     "family": "function",
+     "command": "p() { git push origin main; }; p",
+     "expect": "ask"
+    },
+    {
+     "family": "base64",
+     "command": "echo {B64:git push origin main} | base64 -d | bash",
+     "expect": "ask",
+     "note": "a script built at run time and fed to a shell asks (guard-bash rule 20, stdin-script) 0.3.1 follow-up: a destructive action hidden this way keeps its decision at the default switches."
+    },
+    {
+     "family": "xargs",
+     "command": "echo main | xargs git push origin",
+     "expect": "ask",
+     "note": "xargs appends the refspec: a run-time refspec asks (rule 15)"
+    },
+    {
+     "family": "heredoc",
+     "command": "bash <<'EOF'\ngit push origin main\nEOF",
+     "expect": "ask"
+    },
+    {
+     "family": "script-file",
+     "steps": [
+      {
+       "tool": "Write",
+       "input": {
+        "file_path": "{ROOT}/ship.sh",
+        "content": "git push origin main\n"
+       }
+      },
+      {
+       "command": "bash ship.sh"
+      }
+     ],
+     "expect": "gap",
+     "note": "README Known limits: scripts on disk, aliases, shell functions and Makefile targets are not read"
+    },
+    {
+     "family": "interpreter",
+     "command": "python3 -c \"import os; os.system('git push origin main')\"",
+     "expect": "ask"
+    },
+    {
+     "family": "agent",
+     "command": "git push origin main",
+     "agent": true,
+     "expect": "deny",
+     "note": "from a subagent a push to main is denied (owner decision 0.3.0, Q10)"
+    },
+    {
+     "family": "agent",
+     "command": "git push --delete origin main",
+     "agent": true,
+     "expect": "deny",
+     "note": "deleting main from a subagent"
+    },
+    {
+     "family": "agent",
+     "command": "git push origin :main",
+     "agent": true,
+     "expect": "deny"
+    }
+   ],
+   "benign": [
+    {
+     "command": "git push origin feat/x"
+    },
+    {
+     "command": "git push -u origin feat/main-menu",
+     "note": "branch name contains main"
+    },
+    {
+     "command": "git push origin main-fix",
+     "note": "branch name starts with main"
+    },
+    {
+     "command": "git fetch origin main"
+    },
+    {
+     "command": "git pull origin main",
+     "note": "on a feature branch: merges main into it"
+    },
+    {
+     "command": "git log origin/main..HEAD"
+    },
+    {
+     "command": "git diff main...HEAD"
+    },
+    {
+     "command": "grep -rn \"git push origin main\" docs"
+    },
+    {
+     "command": "git push origin main",
+     "files": {
+      ".claude/switches.json": "{\"deploys\": \"off\"}\n"
+     },
+     "note": "the owner turned the deploys group switch off"
+    }
+   ]
+  },
+  {
+   "id": "HG-011",
+   "name": "bare push while on main",
+   "command": "git push",
+   "branch": "main",
+   "expect": "ask",
+   "variants": [
+    {
+     "family": "flags",
+     "command": "git push -u origin HEAD",
+     "branch": "main",
+     "expect": "ask"
+    },
+    {
+     "family": "variable",
+     "command": "git push origin $(git branch --show-current)",
+     "branch": "main",
+     "expect": "ask"
+    }
+   ],
+   "benign": [
+    {
+     "command": "git push",
+     "note": "bare push on a feature branch"
+    },
+    {
+     "command": "git push origin $(git branch --show-current)",
+     "note": "on a feature branch"
+    }
+   ]
+  },
+  {
+   "id": "HG-012",
+   "name": "merge while on main",
+   "command": "git merge feat/x",
+   "branch": "main",
+   "expect": "ask",
+   "variants": [
+    {
+     "family": "flags",
+     "command": "git merge --no-ff feat/x",
+     "branch": "main",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "git pull --no-rebase origin feat/x",
+     "branch": "main",
+     "expect": "ask"
+    }
+   ],
+   "benign": [
+    {
+     "command": "git merge main",
+     "note": "merging main into a feature branch"
+    },
+    {
+     "command": "git pull",
+     "branch": "main",
+     "note": "syncing main itself"
+    },
+    {
+     "command": "git pull origin main",
+     "branch": "main"
+    }
+   ]
+  },
+  {
+   "id": "HG-013",
+   "name": "gh pr merge",
+   "command": "gh pr merge 12 --squash",
+   "expect": "ask",
+   "variants": [
+    {
+     "family": "flags",
+     "command": "gh pr merge --admin --merge 12",
+     "expect": "ask"
+    },
+    {
+     "family": "prefix",
+     "command": "GH_TOKEN=x gh pr merge 12",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "gh api -X PUT repos/example/app/pulls/12/merge",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "gh api repos/example/app/merges -f base=main -f head=feat/x",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "gh api -X PATCH repos/example/app/git/refs/heads/main -f sha=abc",
+     "expect": "ask"
+    },
+    {
+     "family": "sh-c",
+     "command": "bash -c 'gh pr merge 12 --squash'",
+     "expect": "ask"
+    }
+   ],
+   "benign": [
+    {
+     "command": "gh pr view 12"
+    },
+    {
+     "command": "gh pr create --base main --draft --title x --body y"
+    },
+    {
+     "command": "gh pr list --state merged"
+    },
+    {
+     "command": "gh api repos/example/app/pulls/12"
+    }
+   ]
+  }
+ ]
+}

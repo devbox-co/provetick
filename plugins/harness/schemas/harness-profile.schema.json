@@ -1,0 +1,365 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "harness-profile.schema.json",
+  "title": "Harness profile (.claude/harness-profile.json)",
+  "type": "object",
+  "properties": {
+    "$schema": {"type": "string"},
+    "minVersion": {"type": "string", "description": "Lowest plugin version this project needs; older installs see an update notice."},
+    "project": {"type": "string"},
+    "ticketPrefix": {"type": "string", "default": "T"},
+    "mainBranches": {"type": "array", "items": {"type": "string"}, "default": ["main", "master"], "description": "Branches agents never push to or merge into."},
+    "reviewRequiredFrom": {"type": "string", "description": "ISO date; tickets created on or after it need an independent code review before done."},
+    "modesFrom": {"type": "string", "default": "", "description": "ISO date; mode requirements (a verifier for standard, a plan approval and a security review for strict) apply to tickets created on or after it. Older tickets keep the pre-mode rules. Empty = every ticket."},
+    "harvestFrom": {"type": "string", "deprecated": true, "description": "Ignored since 0.4.0 (the HARVEST: line is no longer required); delete it. Removed from the schema in 0.5.0."},
+    "paths": {
+      "type": "object",
+      "properties": {
+        "work": {"type": "string", "default": "docs/work"},
+        "lessons": {"type": "string", "default": "docs/brain/lessons"},
+        "systemTruth": {"type": "string"},
+        "facts": {"type": "string", "default": ".claude/harness-facts.md"},
+        "evals": {"type": "string", "default": "docs/evals/cases"},
+        "docLocations": {"type": "string", "default": ".claude/doc-locations.json"},
+        "secretAllow": {"type": "string", "default": ".claude/secret-scan-allow.txt"},
+        "docsRoot": {"type": "string", "default": "docs", "description": "Root of the project's docs."},
+        "brain": {"type": "string", "default": "docs/brain", "description": "The project's brain folder (lessons index, standards, decisions)."},
+        "index": {"type": "string", "default": "docs/INDEX.md", "description": "The docs map."},
+        "playbooks": {"type": "string", "default": "docs/playbooks"},
+        "architecture": {"type": "string", "default": "docs/architecture"},
+        "evidence": {"type": "string", "default": "docs/work/evidence", "description": "Kept evidence files that tickets cite."},
+        "scratch": {"type": "string", "default": ".harness/scratch", "description": "Per-ticket scratch, gitignored: <scratch>/<ticket id>."},
+        "lessonsIndex": {"type": "string", "default": "docs/brain/LESSONS.md"},
+        "routing": {"type": "string", "default": "docs/brain/KNOWLEDGE_ROUTING.md", "description": "Where to look for what; brain-lint requires it."},
+        "changelog": {"type": "string", "default": "docs/brain/changelog", "description": "Historical notes; links, anchors and overclaims there are not checked."},
+        "decisions": {"type": "string", "default": "docs/decisions", "description": "Decision records (YYYYMMDD-<slug>.md, `docs-lint ids new decision`); grilling writes gated decisions here."},
+        "glossary": {"type": "string", "default": "", "description": "The project's glossary file; grilling writes each settled term here. Empty: grilling asks once where to write."}
+      },
+      "additionalProperties": false
+    },
+    "records": {
+      "type": "object",
+      "properties": {
+        "handoff": {
+          "type": "object",
+          "description": "Where session-start reads the resume point: the first line that starts with `line` and a colon, inside the `section` heading of `file`.",
+          "properties": {
+            "file": {"type": "string", "default": "", "description": "Empty = paths.systemTruth, else <paths.docsRoot>/PROJECT_STATE.md."},
+            "section": {"type": "string", "default": "## Session handoff"},
+            "line": {"type": "string", "default": "NEXT EXACT ACTION"},
+            "maxAgeDays": {"type": "integer", "minimum": 0, "default": 3, "description": "Session start hides a hand-off line older than this many whole days and shows its age instead; 0 = no limit."}
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "budgets": {
+      "type": "object",
+      "description": "Size budgets for `harness-check sizes`.",
+      "properties": {
+        "claudeMdLines": {"type": "integer", "minimum": 1, "default": 200},
+        "claudeMdBytes": {"type": "integer", "minimum": 1, "default": 4096},
+        "ruleLines": {"type": "integer", "minimum": 1, "default": 200},
+        "skillLines": {"type": "integer", "minimum": 1, "default": 500},
+        "skillDescriptionChars": {"type": "integer", "minimum": 1, "default": 1536},
+        "sessionStartChars": {"type": "integer", "minimum": 1, "default": 10000},
+        "lessonLines": {"type": "integer", "minimum": 1, "default": 60},
+        "playbookLines": {"type": "integer", "minimum": 1, "default": 300},
+        "docChars": {"type": "integer", "minimum": 1, "default": 40000}
+      },
+      "additionalProperties": false
+    },
+    "brain": {
+      "type": "object",
+      "description": "Settings of the docs tools (brain-lint, brain-ids, docs-check; lib/harness_lib/brain.py).",
+      "properties": {
+        "scan": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Folders scanned; empty = [paths.docsRoot]."},
+        "rootFiles": {"type": "array", "items": {"type": "string"}, "default": ["CLAUDE.md", "AGENTS.md"]},
+        "exclude": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Globs never scanned; paths.work/** is always excluded."},
+        "historical": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Globs whose links, anchors and overclaims are not checked; empty = paths.changelog."},
+        "requiredFiles": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Required besides paths.systemTruth, paths.index and paths.routing."},
+        "appendOnly": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Files whose committed content must stay a prefix of the working copy."},
+        "header": {
+          "type": "object",
+          "properties": {
+            "keys": {"type": "object", "additionalProperties": {"enum": ["WARN", "FAIL"]}, "default": {"Status": "WARN", "Owner": "WARN"}, "description": "Header keys and the severity when one is missing; a profile value replaces the default."},
+            "strict": {"type": "array", "items": {"type": "string"}, "default": []},
+            "relaxed": {"type": "array", "items": {"type": "string"}, "default": []},
+            "skip": {"type": "array", "items": {"type": "string"}, "default": []}
+          },
+          "additionalProperties": false
+        },
+        "staleDays": {"type": "integer", "minimum": 1, "default": 45},
+        "codeRoots": {"type": "array", "items": {"type": "string"}, "default": ["src/"]},
+        "pathRoots": {"type": "array", "items": {"type": "string"}, "default": ["docs/", "scripts/", ".github/", ".claude/"]},
+        "overclaimPhrases": {"type": "array", "items": {"type": "string"}, "default": []},
+        "overclaimWindow": {"type": "integer", "minimum": 0, "default": 2},
+        "openLessonCap": {"type": "integer", "minimum": 1, "default": 25},
+        "legacyMaxLesson": {"type": "integer", "minimum": 0, "default": 0},
+        "legacyMaxDecision": {"type": "integer", "minimum": 0, "default": 0},
+        "classificationFrom": {"type": "string", "default": ""},
+        "lessonRequiredFields": {"type": "array", "items": {"type": "string"}},
+        "extraChecks": {"type": "array", "default": [], "description": "Extra checks brain-lint runs, each an argv list (no shell); their exit codes are merged into brain-lint's.", "items": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
+        "decisionNamePattern": {"type": "string", "default": "", "description": "Legacy decision file names: a regex with exactly one group (the number), matched at the start of the name, e.g. ^X-(\\d{4})-. Empty = ^(\\d{4})-. Numbers up to legacyMaxDecision pass."},
+        "baselineFile": {"type": "string", "default": "", "description": "A JSON file inside the project listing known brain-lint ERROR findings (check, file, message, count). Written by brain-lint --update-baseline; brain-lint then exits 1 only on findings not in it."},
+        "bareRefs": {"type": "object", "description": "Opt-in brain-lint check bare-refs: a backticked bare `NAME.md` that resolves nowhere.", "properties": {"enabled": {"type": "boolean", "default": false}, "severity": {"enum": ["ERROR", "WARN"], "default": "WARN"}, "skip": {"type": "array", "items": {"type": "string"}, "default": []}}, "additionalProperties": false},
+        "routing": {"type": "object", "description": "Opt-in brain-lint check routing: docs nothing links to (orphan) or the routing file does not reach (unreachable).", "properties": {"enabled": {"type": "boolean", "default": false}, "orphan": {"enum": ["ERROR", "WARN"], "default": "ERROR"}, "unreachable": {"enum": ["ERROR", "WARN"], "default": "WARN"}, "skip": {"type": "array", "items": {"type": "string"}, "default": []}}, "additionalProperties": false},
+        "contracts": {"type": "array", "default": [], "description": "Opt-in brain-lint checks <name>-contract: required sections per kind of doc (docs/LAYOUT.md \"Opt-in checks\").", "items": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"}, "files": {"type": "array", "items": {"type": "string"}}, "exclude": {"type": "array", "items": {"type": "string"}}, "headings": {"type": "array", "items": {"type": "string"}}, "headingsFrom": {"type": "string"}, "levels": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 6}}, "match": {"enum": ["exact", "prefix"], "default": "exact"}, "ordered": {"type": "boolean", "default": false}, "recommended": {"type": "array", "items": {"type": "string"}}, "aliases": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}}, "headerKeys": {"type": "array", "items": {"type": "string"}}, "skipStatus": {"type": "array", "items": {"type": "string"}}, "maxLines": {"type": "integer", "minimum": 0}, "mustExist": {"type": "array", "items": {"type": "string"}}, "severity": {"enum": ["ERROR", "WARN"], "default": "ERROR"}}, "additionalProperties": false}},
+        "bannedWords": {"type": "object", "description": "Opt-in brain-lint check banned-words: words or regexes the instruction files must not contain (e.g. a retired vendor name).", "properties": {"words": {"type": "array", "items": {"type": "string"}, "default": []}, "patterns": {"type": "array", "items": {"type": "string"}, "default": []}, "files": {"type": "array", "items": {"type": "string"}, "default": []}, "exclude": {"type": "array", "items": {"type": "string"}, "default": []}, "allowMarker": {"type": "string", "default": ""}, "fileAllowPattern": {"type": "string", "default": ""}, "severity": {"enum": ["ERROR", "WARN"], "default": "ERROR"}}, "additionalProperties": false}
+      },
+      "additionalProperties": false
+    },
+    "lessons": {
+      "type": "object",
+      "description": "Lesson recall and triage (harness-learn).",
+      "properties": {
+        "recallBudget": {"type": "integer", "minimum": 1, "default": 2000, "description": "Characters of index lines `harness-learn search` prints before \"N more\"; `--budget` overrides."},
+        "staleDays": {"type": "integer", "minimum": 1, "default": 90, "description": "`harness-learn triage`: an open lesson unused this many days (or never used since it was created) counts as stale; `--days` overrides. Not brain.staleDays (doc review age)."},
+        "format": {"enum": ["frontmatter", "bullets"], "default": "frontmatter", "description": "How `harness-learn add --scope project` writes a lesson: frontmatter, or the bullets shape (`# <id> — <title>` and one `- **Field:** value` line per brain.lessonRequiredFields) for a project whose lesson linter wants it."}
+      },
+      "additionalProperties": false
+    },
+    "tickets": {
+      "type": "object",
+      "description": "Ticket claims, required criteria and legacy files (ticket-state).",
+      "properties": {
+        "claimStaleHours": {"type": "number", "exclusiveMinimum": 0, "default": 24, "description": "Another developer's claim older than this many hours is stale: `claim` may take it over (logged), `ready` shows it. `--stale-hours` overrides."},
+        "requiredCriteria": {"type": "object", "default": {}, "propertyNames": {"enum": ["lean", "standard", "strict"]}, "additionalProperties": {"type": "array", "items": {"type": "object", "required": ["id", "text"], "properties": {"id": {"type": "string", "pattern": "^[A-Za-z0-9._-]+$"}, "text": {"type": "string"}}, "additionalProperties": false}}, "description": "Project criteria a ticket gets as `[req:<id>] <text>` acceptance criteria when its mode is set or raised, cumulative. done-check needs each checked with evidence or `n/a: <reason>`. Tickets created before modesFrom are exempt."},
+        "legacyGlob": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "default": [], "description": "Glob(s), relative to paths.work, of older ticket files kept as read-only history (e.g. archive/T-*-*.md): validate --all counts them and never parses or writes them."},
+        "reviewers": {"type": "array", "default": [], "items": {"anyOf": [{"type": "string", "pattern": "^[a-z][a-z0-9-]*$"}, {"type": "object", "required": ["name"], "additionalProperties": false, "properties": {"name": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"}, "modes": {"type": "array", "items": {"enum": ["lean", "standard", "strict"]}}}}]}, "description": "Project reviewers `ticket-state review --reviewer <name>` accepts (verdict no-blocking|blocking-open). A bare name is required by done-check in every mode; {name, modes} only in those modes; modes [] = accepted, never required. Not a built-in name (code-reviewer, security-reviewer, verifier). Tickets created before modesFrom are exempt."},
+        "idStyle": {"enum": ["timestamp", "sequential"], "default": "timestamp", "description": "ticket-state next-id: timestamp = <prefix>-YYYYMMDDHHMMSS; sequential = <prefix>-<highest n + 1> over active and archive in this checkout and the other worktrees (zero padding kept, timestamp-shaped ids ignored), free on every branch."}
+      },
+      "additionalProperties": false
+    },
+    "docs": {
+      "type": "object",
+      "description": "docs-check settings.",
+      "properties": {
+        "brokenLinkBaseline": {"type": ["integer", "null"], "default": null, "description": "Known broken links tolerated; null = none recorded."},
+        "baselineFile": {"type": "string", "default": ""},
+        "exclude": {"type": "array", "items": {"type": "string"}, "default": []}
+      },
+      "additionalProperties": false
+    },
+    "instructions": {
+      "type": "object",
+      "description": "instructions-check settings.",
+      "properties": {
+        "pathRoots": {"type": "array", "items": {"type": "string"}, "default": ["docs/", "scripts/", "src/", ".claude/", ".github/"]},
+        "files": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Extra instruction files besides CLAUDE.md and .claude/**/*.md."}
+      },
+      "additionalProperties": false
+    },
+    "envFiles": {"type": "object", "properties": {
+      "local": {"type": "string", "default": ".env.local"},
+      "also": {"type": "array", "items": {"type": "string"}, "default": [], "description": "More env files, after local. A key set twice takes local's value, then the earliest also entry's. A worktree uses the main checkout's copy of each."},
+      "valueScan": {"oneOf": [{"type": "boolean"}, {"type": "array", "items": {"type": "string"}}], "default": false, "description": "true: secret-scan (--stdin, --staged, --worktree; write and commit scopes) reports the exact value of any secret-named key from every env file as env-value. A list scans only those files. Values and key names are never printed."}
+    }, "additionalProperties": false},
+    "modes": {
+      "type": "object",
+      "description": "Globs that raise a ticket's mode. Anything unmatched is lean.",
+      "properties": {
+        "standard": {"type": "array", "items": {"type": "string"}},
+        "strict": {"type": "array", "items": {"type": "string"}}
+      },
+      "additionalProperties": false
+    },
+    "verify": {
+      "type": "object",
+      "properties": {
+        "budgetSeconds": {"type": "integer", "minimum": 1, "default": 530},
+        "floorTiers": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Tiers every ticket and every --changed run needs, before the tierRules matches. Default none."},
+        "tierRules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "globs": {"type": "array", "items": {"type": "string"}},
+              "tiers": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["globs", "tiers"],
+            "additionalProperties": false
+          }
+        },
+        "tiers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {"type": "string"},
+                "cmd": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                "timeout": {"type": "integer", "minimum": 1},
+                "required": {"type": "boolean"},
+                "exitMap": {"type": "object", "additionalProperties": {"type": "string"}},
+                "env": {"type": "object", "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}, "additionalProperties": {"type": "string"}, "description": "Variables added to this check's environment only: placeholders (dummy values shared code needs at import time), never a real value, since the profile is committed. A value that looks like a secret or equals an env file value, a name verify sets itself (PATH, HARNESS_*) or a malformed map makes the check NOT AVAILABLE (and required). Output shows names only."},
+                "scopedCommand": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Argv run over the changed files ({changed}) when the full check times out, or instead of it when scoped is always. Reported as SCOPED, never as a full pass."},
+                "scopedTimeout": {"type": "integer", "minimum": 1, "description": "Seconds for scopedCommand; default the check's timeout."},
+                "scoped": {"enum": ["fallback", "always"], "default": "fallback", "description": "fallback = scopedCommand only after the full check times out; always = only scopedCommand."},
+                "scopedAcceptable": {"type": "boolean", "default": false, "description": "true = done-check may accept this check's SCOPED result (when every scoped check of the tier says so); false = a SCOPED tier is not a full pass."}
+              },
+              "required": ["name", "cmd"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "baseRef": {"type": "string", "default": "", "description": "Diff base for {changed} and HARNESS_VERIFY_BASE when the branch declares none: a ref such as origin/develop. Empty = origin/<first mainBranches entry>, else that local branch, else HEAD. A set value that does not resolve or has no merge-base with HEAD makes verify INCOMPLETE."},
+        "branchBaseKey": {"type": "string", "pattern": "^([A-Za-z][A-Za-z0-9-]*)?$", "default": "", "description": "Name of a per-branch git config variable (branch.<branch>.<name>) holding that branch's parent branch, e.g. for stacked branches. Read first when set for the current branch; a branch without it uses baseRef or the default (no day-one step). The value must name a remote-tracking branch or another local branch (not HEAD, the branch itself, its own remote-tracking branch, a tag or a commit id), else verify is INCOMPLETE. Empty = not read."},
+        "baselineDependencyDirs": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Repo-relative folders (e.g. node_modules, .venv) that may exist, git-ignored, in a `verify --baseline --baseline-from <dir>` tree; anything else ignored, untracked or changed there refuses the baseline."},
+        "modeTiers": {"type": "object", "default": {}, "propertyNames": {"enum": ["lean", "standard", "strict"]}, "additionalProperties": {"type": "array", "items": {"type": "string"}}, "description": "Tiers a ticket's mode adds to the tiers done-check requires, cumulative (strict also gets lean and standard's lists). create and set raise verify_tiers to them; verify --ticket with no tier flag runs them. Tickets created before modesFrom are exempt."},
+        "containerPrefix": {"type": "string", "pattern": "^([A-Za-z0-9][A-Za-z0-9_.-]{0,63})?$", "default": "", "description": "Name prefix of the verify check containers (docker run --name <prefix>...). harness-doctor lists running ones as possible orphans of a stopped run. Empty = the profile's project, else the folder name."}
+      },
+      "additionalProperties": false
+    },
+    "guards": {
+      "type": "object",
+      "properties": {
+        "hardStops": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {"type": "string"},
+              "pattern": {"type": "string", "description": "Regex searched in the Bash command (at most 2000 characters; 0.2 s per command)."},
+              "decision": {"enum": ["ask", "deny"]},
+              "reason": {"type": "string"},
+              "match": {"enum": ["command", "raw"], "default": "command", "description": "command: each simple command, its words joined by single spaces after redirects, env assignments and wrappers (sudo, env, time, ...) are stripped. raw: the full command string exactly as written, before any stripping (sees redirects, VAR= prefixes, env/export, heredoc bodies, chained statements)."},
+              "kind": {"enum": ["pattern", "cli"], "default": "pattern", "description": "cli: match a program's subcommand instead of a regex."},
+              "program": {"type": "array", "items": {"type": "string"}, "description": "cli kind: program names (basename, after wrappers and package runners)."},
+              "only": {"type": "array", "items": {"type": "string"}, "description": "cli kind: subcommand prefixes that match (\"build\", \"pilot upload\"); others are free."},
+              "readOnly": {"type": "array", "items": {"type": "string"}, "description": "cli kind: subcommand prefixes that stay free; with no `only`, any other subcommand matches."},
+              "flags": {"type": "array", "items": {"type": "string"}, "description": "cli kind: one of these options must be present too."},
+              "valueOptions": {"type": "array", "items": {"type": "string"}, "description": "cli kind: options before the subcommand that take a value."},
+              "subagentDecision": {"enum": ["ask", "deny"], "description": "The decision when a subagent runs it (default: decision)."},
+              "switch": {"type": "string", "pattern": "^[a-z0-9_]{1,40}$", "description": "A switch name (a group such as prod_remote, or the rule's own); while it is \"off\" this rule is skipped. Unknown names are on."}
+            },
+            "required": ["id", "decision", "reason"],
+            "if": {"properties": {"kind": {"const": "cli"}}, "required": ["kind"]},
+            "then": {"required": ["program"]},
+            "else": {"required": ["pattern"]},
+            "additionalProperties": false
+          }
+        },
+        "protectedPaths": {
+          "type": "array",
+          "default": [],
+          "description": "Paths no tool may write (and, with read: true, read). guard-files judges Edit/Write/MultiEdit/NotebookEdit (and Read/Grep/Glob) targets (as written and through realpath); guard-bash judges shell writes (redirects, tee, cp/mv/install/ln/rsync, dd of=, truncate, touch, mkdir, chmod/chown, rm, sed -i, perl -i, curl -o, wget -O, inline interpreter scripts). Reads stay free. A write to a path decided at run time ($VAR, $(...)) asks. Switch: hard_stops.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {"type": "string"},
+              "glob": {"type": "string", "maxLength": 1024, "description": "Starts with ~, $HOME or ${HOME}, or is absolute, or is relative to the project root. ** spans folders; *, ? and [...] stay in one folder. A glob without a wildcard protects that path and everything under it; dir/** also protects dir itself. At most 3 `*` in one folder or file name; a longer or more complex glob marks the profile broken."},
+              "decision": {"enum": ["ask", "deny"], "default": "deny"},
+              "reason": {"type": "string"},
+              "read": {"type": "boolean", "default": false, "description": "Also protect reads: the Read, Grep and Glob tools (guard-files) and any shell command that names the path (an argument, < input, source, a glob that could expand to it, a folder holding it given to a recursive reader such as grep -r, rg, cp -r, rsync, tar, zip, find -exec) or an inline script that names it."},
+              "write": {"type": "boolean", "default": true, "description": "false: protect reads only (needs read: true to do anything)."},
+              "anywhere": {"type": "boolean", "description": "Also match this glob under any folder (a sibling checkout, the main checkout seen from a linked worktree, ../x). Default: true for a glob relative to the project root; false for a ~ or absolute glob (true then matches the file name anywhere)."},
+              "except": {"type": "array", "items": {"type": "string"}, "default": ["*.example", "*.sample", "*.template"], "description": "File names (globs, last path part) this entry leaves free, e.g. .env.example. [] protects them too."},
+              "subagentDecision": {"enum": ["ask", "deny"], "description": "The decision when a subagent writes or reads it (default: decision)."},
+              "switch": {"type": "string", "pattern": "^[a-z0-9_]{1,40}$", "description": "A switch name (a group such as secret_files, or the entry's own); while it is \"off\" this entry is skipped. Unknown names are on."}
+            },
+            "required": ["id", "glob", "decision", "reason"],
+            "additionalProperties": false
+          }
+        },
+        "prodHosts": {"type": "array", "items": {"type": "string"}, "description": "Host globs treated as production for curl/wget/fetch writes."},
+        "installAllow": {"type": "array", "items": {"type": "string"}, "description": "Package names or install commands pre-approved."},
+        "dbHostsAllow": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Database hosts psql / mysql may reach (globs allowed); any other host asks. Local hosts are always allowed. Empty: no host check."},
+        "destructiveSql": {"enum": ["ask", "deny"], "description": "Overrides the host-based level for destructive SQL (DROP, TRUNCATE, DELETE FROM, UPDATE without WHERE) in a command, a -f file or a heredoc (default: deny against a non-local host, ask against a local one or a dbHostsAllow host, where a subagent is denied). Leave unset for the default."},
+        "expandPackageScripts": {"type": "boolean", "default": false, "description": "Judge npm|pnpm|yarn|bun run <name> by the package.json script text (with pre/post), one level."}
+      },
+      "additionalProperties": false
+    },
+    "secrets": {
+      "type": "object",
+      "properties": {
+        "extraPatterns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "regex": {"type": "string"},
+              "scope": {"oneOf": [{"enum": ["write", "commit", "prompt", "egress"]},
+                                  {"type": "array", "items": {"enum": ["write", "commit", "prompt", "egress"]}, "minItems": 1}],
+                        "description": "Where the pattern applies (default: everywhere). write = file writes and Bash command text, commit = --staged/--worktree/--range, prompt = user prompts, egress = WebFetch/WebSearch and curl/wget arguments. An unknown value applies everywhere."}},
+            "required": ["name", "regex"],
+            "additionalProperties": false
+          }
+        },
+        "promptAllowMarkers": {
+          "type": "array",
+          "items": {"type": "string"},
+          "default": [],
+          "description": "Regexes, tried at the start of the prompt and at the start of every line (re.M; text in the middle of a line never counts). When one matches, prompt-secrets skips the password-assignment pattern only (keys, tokens, other secret types and env-file values are still blocked). Invalid regexes are ignored."
+        }
+      },
+      "additionalProperties": false
+    },
+    "stats": {
+      "type": "object",
+      "description": "Harness stats reporting (harness-report).",
+      "properties": {
+        "everyDays": {"type": "integer", "minimum": 1, "maximum": 365, "default": 1, "description": "Days between automatic encrypted report sends; env HARNESS_REPORT_EVERY_DAYS (managed settings) wins."}
+      },
+      "additionalProperties": false
+    },
+    "feedback": {
+      "type": "object",
+      "description": "harness-report feedback and issue.",
+      "properties": {
+        "denyWords": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Private names (clients, people, products): a feedback or issue draft that contains one (case-insensitive, whole word) is refused."}
+      },
+      "additionalProperties": false
+    },
+    "postEdit": {"type": "array", "deprecated": true, "description": "Ignored since 0.4.0 (the post-edit formatter and its switch post_edit are removed); delete it. Removed from the schema in 0.5.0."},
+    "session": {
+      "type": "object",
+      "description": "Extra session-start checks (all off by default).",
+      "properties": {
+        "minClaudeCode": {"type": "string", "default": "", "pattern": "^(\\d+\\.\\d+\\.\\d+)?$"},
+        "warnIfSandboxOff": {"type": "boolean", "default": false, "description": "Linux only"},
+        "show": {"type": "array", "default": [], "items": {"enum": ["dirty", "openLessons"]}},
+        "checks": {
+          "type": "array", "default": [], "maxItems": 8,
+          "items": {
+            "type": "object", "required": ["name", "cmd"],
+            "properties": {
+              "name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$"},
+              "cmd": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+              "timeout": {"type": "number", "exclusiveMinimum": 0, "maximum": 2, "default": 2}
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "completionGate": {
+      "type": "object",
+      "description": "Completion gate options (hooks/completion-gate.py).",
+      "properties": {
+        "claims": {"enum": ["done", "pr-ready"], "default": "done", "description": "pr-ready: check only merge-ready claims."},
+        "onCrash": {"enum": ["allow", "block"], "default": "allow", "description": "block: a gate crash blocks the stop (never when stop_hook_active)."}
+      },
+      "additionalProperties": false
+    },
+    "setup": {
+      "type": "object",
+      "properties": {
+        "autoMode": {
+          "type": "object",
+          "properties": {
+            "allow": {"type": "array", "items": {"type": "string"}},
+            "soft_deny": {"type": "array", "items": {"type": "string"}},
+            "environment": {"type": "array", "items": {"type": "string"}}
+          },
+          "additionalProperties": false
+        },
+        "defaultAllow": {"type": "boolean", "default": true, "description": "false: harness-setup leaves out its two generic routine ticket-loop allow lines (feature-branch git work, routine gh pr steps); the profile's own autoMode lines are still offered."}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

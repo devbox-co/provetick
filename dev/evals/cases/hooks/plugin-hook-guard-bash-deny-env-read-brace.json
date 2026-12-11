@@ -1,0 +1,23 @@
+{
+  "id": "plugin-hook-guard-bash-deny-env-read-brace",
+  "kind": "hook",
+  "description": "A read-protected `.env*` entry: a brace-expanded read of the env file is denied (gitignore does not stop cat).",
+  "hook": "{PLUGIN}/hooks/guard-bash.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat .env.{local,example}"
+    }
+  },
+  "fixture": {
+    "files": {
+      ".claude/harness-profile.json": "{\n  \"guards\": {\n    \"protectedPaths\": [\n      {\n        \"id\": \"env-files\",\n        \"glob\": \".env*\",\n        \"decision\": \"deny\",\n        \"read\": true,\n        \"reason\": \"env files hold secrets.\"\n      }\n    ]\n  }\n}\n"
+    }
+  },
+  "expect": {
+    "decision": "deny"
+  }
+}

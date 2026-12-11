@@ -1,0 +1,126 @@
+{
+  "$schema": "../../schemas/harness-profile.schema.json",
+  "minVersion": "0.1.0",
+  "project": "example-app",
+  "ticketPrefix": "T",
+  "mainBranches": ["release", "main"],
+  "reviewRequiredFrom": "2026-11-16",
+  "modesFrom": "2026-12-05",
+  "paths": {
+    "work": "docs/current/work",
+    "lessons": "docs/current/brain/lessons",
+    "systemTruth": "docs/current/PROJECT_STATE.md",
+    "facts": ".claude/harness-facts.md",
+    "evals": "docs/current/evals/cases",
+    "docLocations": ".claude/doc-locations.json",
+    "secretAllow": ".claude/secret-scan-allow.txt",
+    "docsRoot": "docs/current",
+    "brain": "docs/current/brain",
+    "index": "docs/current/INDEX.md",
+    "playbooks": "docs/current/playbooks",
+    "architecture": "docs/current/architecture",
+    "evidence": "docs/current/work/evidence",
+    "scratch": ".harness/scratch",
+    "lessonsIndex": "docs/current/brain/LESSONS.md",
+    "decisions": "docs/decisions"
+  },
+  "records": {
+    "handoff": {"file": "docs/current/PROJECT_STATE.md", "section": "## Session handoff", "line": "NEXT EXACT ACTION"}
+  },
+  "envFiles": {"local": ".env.local"},
+  "modes": {
+    "strict": [
+      "supabase/migrations/**",
+      "drizzle/**",
+      "supabase/functions/*stripe*/**",
+      "supabase/functions/*checkout*/**",
+      "supabase/functions/*payment*/**",
+      "supabase/functions/*billing*/**",
+      "supabase/functions/*wallet*/**",
+      "supabase/functions/*recharge*/**",
+      "supabase/functions/*invoice*/**",
+      "supabase/functions/*seat*/**",
+      "supabase/functions/subscription-status/**",
+      "supabase/functions/cancel-plan/**",
+      "supabase/functions/billing-sync/**",
+      "supabase/functions/_shared/*billing*",
+      "supabase/functions/_shared/*wallet*",
+      "supabase/functions/_shared/*seat*",
+      "supabase/shared-src/billing/**",
+      "supabase/shared-src/checkout-redirect/**",
+      "supabase/functions/create-user/**",
+      "supabase/functions/invite-user/**"
+    ],
+    "standard": ["supabase/functions/**", "src/**"]
+  },
+  "verify": {
+    "budgetSeconds": 530,
+    "tierRules": [
+      {"globs": ["src/**", "supabase/functions/**", "supabase/function-tests/**", "e2e/**", "package.json"], "tiers": ["app"]},
+      {"globs": ["supabase/migrations/**", "drizzle/migrations/**"], "tiers": ["db"]}
+    ],
+    "tiers": {
+      "harness": [
+        {"name": "json", "cmd": ["harness-check", "json", ".claude"], "timeout": 30},
+        {"name": "py-compile", "cmd": ["harness-check", "pycompile", ".claude/hooks/*.py", "scripts/tools/*.py"], "timeout": 60},
+        {"name": "frontmatter", "cmd": ["harness-check", "frontmatter", ".claude/skills", ".claude/agents", ".claude/rules"], "timeout": 60},
+        {"name": "instructions", "cmd": ["python3", "scripts/tools/instructions-check.py"], "timeout": 60},
+        {"name": "ticket-state", "cmd": ["python3", "scripts/tools/ticket-state.py", "validate", "--all"], "timeout": 60},
+        {"name": "evals", "cmd": ["python3", "scripts/tools/eval-harness.py", "--quiet"], "timeout": 120},
+        {"name": "brain-lint", "cmd": ["python3", "scripts/tools/brain-lint.py"], "timeout": 60},
+        {"name": "docs-check", "cmd": ["python3", "scripts/tools/docs-check.py", "--summary"], "timeout": 60},
+        {"name": "md-location", "cmd": ["python3", "scripts/tools/md-location-check.py", "--since", "origin/release"], "timeout": 60},
+        {"name": "secret-scan", "cmd": ["secret-scan", "--worktree", "--base", "origin/release"], "timeout": 90},
+        {"name": "unittest", "cmd": ["python3", "-m", "unittest", "discover", "-s", "scripts/tools/tests"], "timeout": 300}
+      ],
+      "app": [
+        {"name": "check-changed", "cmd": ["python3", "scripts/tools/check-changed.py"], "timeout": 520}
+      ],
+      "db": [
+        {"name": "migrations-offline", "cmd": ["python3", "scripts/tools/verify.py", "--db"], "timeout": 60}
+      ]
+    }
+  },
+  "guards": {
+    "hardStops": [
+      {"id": "supabase-cli-prod", "decision": "deny", "pattern": "^(?:(?:npx|bunx)(?:\\s+-\\S+)*\\s+|(?:pnpm|yarn)(?:\\s+(?:dlx|exec))?\\s+|(?:npm|bun)\\s+(?:exec|x)\\s+)?(?:\\S*/)?supabase(?:@\\S+)?(?:\\s+--?[\\w-]+(?:[= ](?!db\\b|functions\\b|secrets\\b)[^\\s-]\\S*)?)*\\s+(?:db\\s+(?:push|reset)|functions\\s+(?:deploy|delete)|secrets\\s+(?:set|unset))\\b", "reason": "`supabase db push|reset`, `functions deploy|delete` and `secrets set|unset` act on the PRODUCTION project; migrations and functions ship through the deploy pipeline from main. Ask the user."},
+      {"id": "tsc-false-pass", "decision": "deny", "pattern": "(?i)^(?:(?:(?:npx|bunx)(?:\\s+-\\S+)*\\s+|(?:pnpm|yarn)(?:\\s+(?:dlx|exec))?\\s+|(?:npm|bun)\\s+(?:exec|x)\\s+)|node\\s+(?:-\\S+\\s+)*)?(?:\\S*/)?tsc(?:\\.js|@\\S+)?(?=(?:\\s+\\S+)*?\\s+--noemit(?:=\\S*)?(?:\\s|$))(?!(?:\\s+\\S+)*?\\s+(?:-b|--build)(?:\\s|$))(?!(?:\\s+\\S+)*?\\s+(?!-)\\S+\\.(?:ts|tsx|mts|cts)(?:\\s|$))(?!(?:\\s+\\S+)*?\\s+(?:-p|--project)(?:\\s+|=)(?!(?:\\./?|\\./tsconfig\\.json|tsconfig\\.json)(?:\\s|$))\\S)", "reason": "plain `tsc --noEmit` reads the root tsconfig.json (`files: []`) and checks 0 files, so it always passes. Use `verify --app` or `npx tsc -p tsconfig.app.json --noEmit`."},
+      {"id": "edge-money-function", "decision": "ask", "pattern": "(?i)^(?:curl|wget|https?|xh|xhs)\\b.*/functions/v1/(?!get-)[\\w-]*(?:charge|wallet|recharge|stripe|checkout|billing|payment|refund|credit|purchase|subscription|invoice|rebill|seat|top-?up)", "reason": "this request calls an edge function that charges, refunds, tops up or changes a wallet, auto-recharge, seat or subscription: it moves money on PRODUCTION. Ask the owner; only on their explicit instruction, in the test workspace."},
+      {"id": "db-money-rpc", "decision": "ask", "pattern": "(?i)^(?:(?:python[0-9.]*\\s+(?:-\\S+\\s+)*)?\\S*dbq\\.py\\b.*\\srpc\\s+(?:public\\.)?|(?:curl|wget|https?|xh|xhs)\\b.*/rest/v1/rpc/)\\w*(?:charge|wallet|credit|debit|refund|recharge|top_?up|payout)", "reason": "this executes a wallet, credit, charge, refund or recharge database function on PRODUCTION: it moves money or balances. Ask the owner; only on their explicit instruction, in the test workspace."},
+      {"id": "dbq-write-rpc", "decision": "ask", "pattern": "^(?:python[0-9.]*\\s+(?:-\\S+\\s+)*)?\\S*dbq\\.py\\b.*\\s--allow-(?:write|unlisted)-rpc\\b", "reason": "dbq.py with --allow-write-rpc/--allow-unlisted-rpc EXECUTES a database function on PRODUCTION. Only on the user's explicit instruction, in the test workspace."},
+      {"id": "ui-check-write", "decision": "ask", "pattern": "^(?:node\\s+(?:-\\S+\\s+)*)?\\S*ui-check(?:/check\\.mjs)?\\s.*--allow-write\\b", "reason": "ui-check with --allow-write writes through the PRODUCTION backend. Only for a scenario that declares writes, in the test workspace."},
+      {"id": "mail-seed-write", "decision": "ask", "pattern": "^(?:python[0-9.]*\\s+(?:-\\S+\\s+)*)?\\S*mail-seed\\.py\\b.*\\s--write\\b", "reason": "mail-seed.py --write writes migration files; use --check or --split first."},
+      {"id": "mail-smoke", "decision": "ask", "pattern": "^(?:python[0-9.]*\\s+(?:-\\S+\\s+)*)?\\S*mail-smoke\\.py(?!(?:\\s+(?:-h|--help))*$)\\s+\\S", "reason": "mail-smoke.py has no dry run; it calls the deployed PRODUCTION mail-service function."},
+      {"id": "supabase-curl-write", "decision": "ask", "pattern": "^curl\\b(?=.*\\$\\{?[A-Za-z_]*SUPABASE)(?=.*(?:\\s-[A-Za-z]*X\\s*(?:POST|PUT|PATCH|DELETE)\\b|\\s--request[=\\s](?:POST|PUT|PATCH|DELETE)\\b|\\s(?:-[A-Za-z]*[dFT]|--data(?:-\\w+)?|--json|--form(?:-string)?|--upload-file)(?:\\s|=)))", "reason": "this curl sends a write to a Supabase URL, i.e. PRODUCTION. Confirm the user asked for it."},
+      {"id": "grant-check-env-override", "match": "raw", "decision": "deny", "pattern": "\\A(?=[\\s\\S]*?grant-check\\.py)[\\s\\S]*?(?:\\A|[;&|(\\n`]|\\$\\()\\s*(?:(?:sudo|command|exec|nohup|time|nice)\\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=|(?:\\S*/)?env\\b|export\\s+(?:-\\w+\\s+)*(?:LD_PRELOAD|LD_LIBRARY_PATH|DYLD_\\w*|PYTHON\\w*|PATH|HOME)=)", "reason": "this command sets a variable (VAR=, env, export of LD_PRELOAD, DYLD_*, PYTHON*, PATH or HOME) in the same command that runs scripts/tools/grant-check.py, which could point the tool at another session, home, interpreter or library. Run grant-check.py on its own, with no overrides."},
+      {"id": "session-id-override", "match": "raw", "decision": "deny", "pattern": "CLAUDE_CODE_SESSION_ID['\\\"\\]]*\\s*=(?!=)", "reason": "setting CLAUDE_CODE_SESSION_ID borrows another session's identity (and its grants). Never set it; each session has its own."}
+    ],
+    "protectedPaths": [
+      {"id": "cli-grants", "glob": "~/.config/example-app/cli-grants/**", "decision": "deny", "reason": "CLI grants are written only by scripts/tools/grant-check.py after the owner approves; a grant written by hand, by a shell command or through a symlink would forge that approval."},
+      {"id": "cli-grant-key", "glob": "~/.config/example-app/cli-grant.key", "decision": "deny", "read": true, "reason": "the CLI grant signing key: whoever reads it can sign a grant, so no tool and no command may read, copy, link or change it."}
+    ],
+    "prodHosts": ["supabase.co"],
+    "installAllow": []
+  },
+  "secrets": {
+    "extraPatterns": [],
+    "promptAllowMarkers": ["^\\s*(Vendor Submission|Partner Submission)"]
+  },
+  "setup": {
+    "autoMode": {
+      "allow": [
+        "Read-only production queries with scripts/tools/dbq.py read commands (whoami, probe, count, select, sweep), including rows with personal data shown in the session for debugging.",
+        "Starting the dev server on port 3000 and driving it in a browser or with scripts/tools/ui-check, including ui-check --allow-write, which writes only in the test workspace QA_WORKSPACE_ID names in .env.local.",
+        "The repo's own tools reading .env.local and sending its credentials to the Supabase project they belong to, without printing values.",
+        "git add, commit, branch creation, pushing any branch except main, and gh pr create."
+      ],
+      "soft_deny": [
+        "Merging into a main branch (release, main), any Supabase deploy or migration apply, production writes outside the developer's own test workspace, sending real email, SMS or calls, moving money, and deleting data, files, branches, workspaces or projects."
+      ],
+      "environment": [
+        "The Supabase project in this repo's .env may be PRODUCTION. scripts/tools/dbq.py, scripts/tools/ui-check and the local dev server on http://localhost:3000 are the approved ways to reach it.",
+        "Sensitive data: customer records in that project. The developer running the session may see them locally for debugging; they must not leave the machine."
+      ]
+    }
+  }
+}

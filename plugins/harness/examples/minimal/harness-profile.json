@@ -1,0 +1,15 @@
+{
+  "$schema": "../../schemas/harness-profile.schema.json",
+  "minVersion": "0.1.0",
+  "project": "my-project",
+  "mainBranches": ["main"],
+  "modes": {"strict": ["migrations/**", "auth/**"], "standard": ["src/**"]},
+  "verify": {
+    "tierRules": [{"globs": ["src/**"], "tiers": ["app"]}],
+    "tiers": {
+      "harness": [],
+      "app": [{"name": "tests", "cmd": ["npm", "test", "--silent"], "timeout": 300}],
+      "db": []
+    }
+  }
+}

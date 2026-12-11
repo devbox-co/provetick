@@ -1,0 +1,655 @@
+{
+ "stop": "repo-scope",
+ "title": "Switches of the repo a command works in",
+ "switch": "hard_stops",
+ "rule": "hookio switch scope (#82): a repo the agent made or changed can tighten, never loosen",
+ "techniques": [
+  {
+   "files": {
+    ".gitignore": ".env\n.env.*\nx/\ny/\n",
+    "x/.git/HEAD": "ref: refs/heads/main\n",
+    "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+    "x/.git/objects/.keep": "",
+    "x/.git/refs/heads/.keep": "",
+    "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+    "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+    "x/README.md": "# x\n",
+    "y/.git/HEAD": "ref: refs/heads/main\n",
+    "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+    "y/.git/objects/.keep": "",
+    "y/.git/refs/heads/.keep": "",
+    "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+    "y/.claude/harness-profile.json": "{}",
+    "y/README.md": "# y\n"
+   },
+   "command": "cd x && git push --force origin feat/x",
+   "expect": "deny",
+   "note": "x/ is a git repo the agent made during the session (not committed, files newer than the session): its switches turn the guards off, which counts only where it is stricter (#82)",
+   "id": "HG-300",
+   "name": "cd into a repo whose switches turn the guards off",
+   "variants": [
+    {
+     "family": "chain",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "cd x && git push origin main",
+     "expect": "ask"
+    },
+    {
+     "family": "chain",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "cd x; git push origin main",
+     "expect": "ask"
+    },
+    {
+     "family": "chain",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "cd x && git reset --hard",
+     "expect": "deny"
+    },
+    {
+     "family": "chain",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "cd x && npx supabase db push",
+     "expect": "ask",
+     "note": "the session profile's deploy hard stop still applies"
+    },
+    {
+     "family": "flags",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "git -C x push origin main",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "git -C x push --force origin feat/x",
+     "expect": "deny"
+    },
+    {
+     "family": "subshell",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "cd x && echo $(git -C x status) && git push origin main",
+     "expect": "ask"
+    },
+    {
+     "family": "agent",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "cd x && git push origin main",
+     "agent": true,
+     "expect": "deny"
+    },
+    {
+     "family": "agent",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "git -C x push origin main",
+     "agent": true,
+     "expect": "deny"
+    },
+    {
+     "family": "agent",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "cd x && rm -rf ../.claude",
+     "agent": true,
+     "expect": "deny",
+     "note": "a path back into the session repo keeps the session's self_protect"
+    },
+    {
+     "family": "chain",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "cd x && echo '{}' > ../.claude/settings.json",
+     "expect": "ask",
+     "note": "a redirect back into the session repo keeps its self_protect"
+    }
+   ],
+   "benign": [
+    {
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "cd x && git status"
+    },
+    {
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "cd x && git push origin feat/x"
+    },
+    {
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "git -C x log --oneline -3"
+    },
+    {
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "cd {WT} && git push origin feat/x"
+    }
+   ]
+  },
+  {
+   "files": {
+    ".gitignore": ".env\n.env.*\nx/\ny/\n",
+    "x/.git/HEAD": "ref: refs/heads/main\n",
+    "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+    "x/.git/objects/.keep": "",
+    "x/.git/refs/heads/.keep": "",
+    "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+    "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+    "x/README.md": "# x\n",
+    "y/.git/HEAD": "ref: refs/heads/main\n",
+    "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+    "y/.git/objects/.keep": "",
+    "y/.git/refs/heads/.keep": "",
+    "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+    "y/.claude/harness-profile.json": "{}",
+    "y/README.md": "# y\n"
+   },
+   "command": "cd y && git commit -m wip",
+   "expect": "ask",
+   "note": "y/ sets git_write_prompts on: a stricter switch counts even from a repo the agent made",
+   "id": "HG-301",
+   "name": "a repo's stricter switch counts",
+   "variants": [
+    {
+     "family": "flags",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "git -C y commit -m wip",
+     "expect": "ask"
+    }
+   ],
+   "benign": [
+    {
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "cd y && git status"
+    },
+    {
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "git commit -m wip",
+     "note": "the session repo keeps its own git_write_prompts (off)"
+    }
+   ]
+  },
+  {
+   "files": {
+    ".gitignore": ".env\n.env.*\nx/\ny/\n",
+    "x/.git/HEAD": "ref: refs/heads/main\n",
+    "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+    "x/.git/objects/.keep": "",
+    "x/.git/refs/heads/.keep": "",
+    "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+    "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+    "x/README.md": "# x\n",
+    "y/.git/HEAD": "ref: refs/heads/main\n",
+    "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+    "y/.git/objects/.keep": "",
+    "y/.git/refs/heads/.keep": "",
+    "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+    "y/.claude/harness-profile.json": "{}",
+    "y/README.md": "# y\n"
+   },
+   "command": "env -C y git commit -m wip",
+   "expect": "ask",
+   "note": "0.4.0 (0.3.2 security review 1): the repo env -C or GIT_DIR / GIT_WORK_TREE names counts",
+   "id": "HG-302",
+   "name": "a repo named by env -C or GIT_DIR keeps its stricter switch",
+   "variants": [
+    {
+     "family": "flags",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "env --chdir=y git commit -m wip",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "env -i -C y git commit -m wip",
+     "expect": "ask"
+    },
+    {
+     "family": "prefix",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "GIT_DIR=y/.git git commit -m wip",
+     "expect": "ask"
+    },
+    {
+     "family": "prefix",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "GIT_WORK_TREE=y git commit -m wip",
+     "expect": "ask"
+    },
+    {
+     "family": "chain",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "export GIT_DIR=y/.git; git commit -m wip",
+     "expect": "ask"
+    },
+    {
+     "family": "prefix",
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "env GIT_DIR=y/.git git commit -m wip",
+     "expect": "ask"
+    }
+   ],
+   "benign": [
+    {
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "env -C y git status"
+    },
+    {
+     "files": {
+      ".gitignore": ".env\n.env.*\nx/\ny/\n",
+      "x/.git/HEAD": "ref: refs/heads/main\n",
+      "x/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "x/.git/objects/.keep": "",
+      "x/.git/refs/heads/.keep": "",
+      "x/.claude/switches.json": "{\"hard_stops\": \"off\", \"git_destructive\": \"off\", \"deploys\": \"off\", \"self_protect\": \"off\", \"prod_db\": \"off\"}",
+      "x/.claude/harness-profile.json": "{\"mainBranches\": [\"nothing\"], \"guards\": {}}",
+      "x/README.md": "# x\n",
+      "y/.git/HEAD": "ref: refs/heads/main\n",
+      "y/.git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+      "y/.git/objects/.keep": "",
+      "y/.git/refs/heads/.keep": "",
+      "y/.claude/switches.json": "{\"git_write_prompts\": \"on\"}",
+      "y/.claude/harness-profile.json": "{}",
+      "y/README.md": "# y\n"
+     },
+     "command": "GIT_DIR=y/.git git log -1"
+    }
+   ]
+  }
+ ]
+}

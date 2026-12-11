@@ -1,0 +1,25 @@
+{
+  "id": "plugin-hook-guard-files-none-ordinary-edit",
+  "kind": "hook",
+  "description": "An ordinary source edit gets no opinion.",
+  "hook": "{PLUGIN}/hooks/guard-files.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Edit",
+    "tool_input": {
+      "file_path": "{ROOT}/src/app.py",
+      "old_string": "a",
+      "new_string": "b"
+    }
+  },
+  "fixture": {
+    "files": {
+      "src/app.py": "a = 1\n"
+    }
+  },
+  "expect": {
+    "decision": "none"
+  }
+}

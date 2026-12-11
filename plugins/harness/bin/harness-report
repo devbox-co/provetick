@@ -1,0 +1,1744 @@
+#!/usr/bin/env python3
+"""harness-report: your own harness stats, the encrypted report to the harness admin, crash
+issues and developer feedback.
+
+    harness-report show [--days N] [--json]   your own summary (default: the last 7 days)
+    harness-report consent [--yes | --revoke] explain what is shared; --yes agrees (needs a real
+                                              terminal and a 4-character code typed back on it),
+                                              --revoke withdraws (exit 1, and sending
+                                              stops from this project, when the data
+                                              folder refuses it; see revoke())
+    harness-report status                     one line for the session banner (no network)
+    harness-report send [--dry-run]           the encrypted report (see below)
+    harness-report problems [--dry-run] [--include-rules]
+                                              harness-bug issues for crashes
+    harness-report issue --title T [--body-file F] [--steps-file S] [--expected E] [--actual A]
+                         [--yes]              file a harness-bug issue you wrote (dry run unless
+                                              --yes)
+    harness-report feedback --kind K --title T --body-file F [--yes]
+                                              queue a harness-feedback issue (draft unless --yes);
+                                              K: lesson docs script wrong-block confusing idea
+    harness-report feedback --list | --drop ID
+                                              show the queued feedback / cancel one item
+    harness-report auto                       session start: what is due (send, crash issues,
+                                              queued feedback) runs detached; returns at once
+
+send     builds the summary (harness_lib.stats.summarize) from the last send up to now (the last
+         7 days when there was no send in the last 28), so reports never overlap. Automatic sends
+         happen every stats.report_every_days() days: env HARNESS_REPORT_EVERY_DAYS (managed
+         settings), else profile stats.everyDays, else 1 (daily), with one hour of grace so a
+         daily session at about the same time still sends. Sent only with consent for the
+         CURRENT admin key and repo, and only when keys/stats-admin.pub matches its pinned
+         fingerprint (keys/stats-admin.fingerprint, or env HARNESS_STATS_KEY_FINGERPRINT from
+         managed settings) and keys/report-issue.txt pins the issue number; otherwise, or with
+         --dry-run, the JSON that would be encrypted is printed and nothing leaves the machine.
+         Encryption: 64 random bytes (AES-256 key + HMAC key) wrapped with RSA-OAEP; HMAC-SHA256
+         over the ciphertext. The envelope has no sender field. The repo is plugin.json
+         "repository".
+problems one fingerprint per crash (component|error|where in errors.jsonl), new since the last
+         run (a hook Claude Code cut off or that exited non-zero is a crash too: HookTimeout /
+         HookExit, read from the transcript at Stop). Hook rules that fire 3+ times in one day are added only with --include-rules. An
+         existing harness-bug issue with the fingerprint gets exactly "+1 seen again (version X)",
+         else a new issue is opened. The body holds only allowlisted crash fields
+         (errors.clean_crash): component, error class, where, plugin version and the affected
+         versions, python, OS, Claude Code version, hook event/tool, rule, the decision taken,
+         the hook's duration (timeout or exit code), the plugin-only traceback (file relative to
+         the plugin, line, function), first/last seen and counts; the exception message only when
+         it passes errors.safe_message and the secret scan. No names, no paths outside the plugin.
+         `auto` runs it at session start whenever a valid crash is newer than the last run (at
+         most one attempt an hour; consent, the pinned key and the repo must be ok; a build that
+         ships no stats key at all, the public one, needs only consent and the repo).
+Public build: with no keys/stats-admin.pub, usage stats are off (stats.STATS_OFF); `status`
+         (on stderr, so its one stdout line is unchanged), `consent`, `send` and harness-doctor
+         say so. Crash issues and queued feedback still post to plugin.json "repository" with
+         consent; `issue` posts on its --yes as in every build.
+issue    a harness-bug issue from the developer's own words, laid out as What happened / Steps to
+         reproduce / Expected / Actual. Scrubbing (the same for feedback): the secret scan refuses
+         any finding (naming only line and type); a word from the profile's feedback.denyWords
+         refuses (case-insensitive whole word; the word is not echoed); URL credentials, email
+         addresses, IP addresses and absolute or home paths are replaced. Dedupe by the
+         fingerprint of the normalised title. An "Environment" block is added after the
+         scrubbing (plugin, python, OS and Claude Code versions, the newest crash fingerprints of
+         the last 7 days). Prints the draft unless --yes.
+feedback the same scrubbing; --yes only QUEUES the item (an outbox in the data folder, 0600).
+         The switch auto_post_feedback "off" (default on) stops `auto` from posting the queue
+         (feedback and shared lessons stay queued; the report and crash issues are separate).
+         `auto` posts it at the next daily run (consent needed, at most 5 items a run) as a
+         harness-feedback issue labelled kind:<kind>, or a "+1 seen again" comment when an issue
+         with the same title fingerprint exists. --list shows the queue, --drop ID cancels one.
+         An item the privacy check refuses at posting time is kept in outbox/refused/ (never
+         retried; --list shows it with the reason, the session banner says so once a day): queue
+         the fixed text again with the same title, or --drop ID.
+consent  ONE consent covers the stats report, crash issues and queued feedback (consent.json
+         "scope" ["stats", "crash", "feedback"], "text_version" 4). A consent given before 0.1.5
+         (no scope), before 0.2.0 (text_version 2: the text did not list cost data) or before
+         0.3.1 (text_version 3: no per-hook timings, hook timeouts / exits, Claude Code version or
+         crash rule / decision / duration) reads `stale` until the person agrees again. Version-proof command (still works when several plugin versions are cached):
+           H=$(ls -d ~/.claude/plugins/cache/provetick-marketplace/harness/*/ | sort -V | tail -1); "${H}bin/harness-report" consent --yes
+         Run it in a terminal (VS Code: Ctrl+` opens one). In the terminal version of Claude Code
+         you can also type `! harness-report consent --yes` at the prompt; in the VS Code chat a
+         line starting with `!` is sent to Claude as text, not run.
+         --yes needs stdin to be a terminal, then shows a random 4-character code on /dev/tty and
+         reads it back from /dev/tty (a wrong code, no answer or no /dev/tty records nothing).
+         Claude is instructed never to give consent; this is not a hard lock (a program can fake a
+         terminal): the terminal check and the code are a speed bump against an agent agreeing by
+         accident, not a lock against one that sets out to.
+Sandbox (macOS): when the Claude Code sandbox blocks gh (keychain unreadable, x509 OSStatus
+-26276), each gh call goes to the GitHub REST API instead (curl; token from GH_TOKEN, GITHUB_TOKEN
+or `gh auth token`, never printed or logged) and the reason is printed once in plain words; if
+that fails too, "gh failed" carries the same reason and fallback. A write the sandbox denies names
+the folder and the sandbox.filesystem.allowWrite exclusion it needs. One exception: `feedback --yes`
+never needs it. When the data folder is read-only (the sandbox writes only the project), the
+scrubbed item waits in the main checkout's .harness/feedback-outbox/ (else this checkout's; folder
+0700, files 0600, a `*` .gitignore), `feedback --list` and `--drop` cover it, and the next `auto`
+(session start, outside the sandbox) moves it into the data folder outbox, merged with an item of
+the same id. Posting is unchanged: consent, then the privacy check again. A file git tracks there
+is never moved (a repo cannot post under your account).
+Exit: 0 ok, 1 refused / failed, 2 usage.
+"""
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))  # noqa: E401,E702
+
+import argparse  # noqa: E402
+import contextlib  # noqa: E402
+import datetime  # noqa: E402
+import hashlib  # noqa: E402
+import importlib.machinery  # noqa: E402
+import importlib.util  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import secrets  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
+from io import StringIO  # noqa: E402
+
+from harness_lib import hookio as io, errors, sandbox, lessons, profile, stats  # noqa: E402
+
+DAY = datetime.timedelta(days=1)
+HOUR = datetime.timedelta(hours=1)
+SEND_GRACE = HOUR             # a daily session a little earlier than yesterday's still sends
+PROBLEMS_EVERY = HOUR         # at most one automatic crash-issue attempt an hour
+FEEDBACK_EVERY = DAY          # queued feedback: one batch a day
+FEEDBACK_BATCH = 5
+AUTO_POST_SWITCH = "auto_post_feedback"   # off: the daily run never posts the feedback queue
+AUTO_GH_TIMEOUT = 5.0         # each gh call of the detached `auto --run` for issues
+GH_TIMEOUT = [20.0]
+RULE_DAILY_THRESHOLD = 3
+LOCK_STALE_SECONDS = 600
+CONSENT_SCOPE = ["stats", "crash", "feedback"]
+CONSENT_TEXT_VERSION = 4   # 3 (0.2.0): the text lists cost data and the personal-data scan;
+                           # 4 (0.3.1): per-hook timings, hook timeouts / exits, the Claude Code
+                           # version, and rule / decision / duration in crash issues
+FEEDBACK_KINDS = ("lesson", "docs", "script", "wrong-block", "confusing", "idea")
+FEEDBACK_LABEL = "harness-feedback"
+# `!` at the prompt runs a command only in the terminal version of Claude Code (the VS Code chat
+# sends it to Claude as text), and whether it gets a TTY depends on the setup: lead with a terminal.
+CONSENT_CMD = ('H=$(ls -d ~/.claude/plugins/cache/provetick-marketplace/harness/*/ | sort -V | tail -1); '
+               '"${H}bin/harness-report" consent --yes')
+CONSENT_HINT = ("run it in a terminal (VS Code: Ctrl+` opens one): " + CONSENT_CMD + " (in the "
+                "terminal version of Claude Code you can also type `! harness-report consent --yes` "
+                "at the prompt)")
+MAX_TITLE = 120
+MAX_BODY = 20000
+SENT = """One consent covers three things; none of them leaves your machine without it:
+
+1. The encrypted stats report (`harness-report send`, once a day by default):
+  - counts from your local harness event log since the last report: sessions, plugin version and
+    whether it was outdated (against the newest release), the Claude Code version, hook decisions
+    by rule (ask/deny/block), hook crashes by component and error class, per-hook timings (run
+    counts and p50/p95 milliseconds per hook), hook timeouts and non-zero exits per hook, switches
+    turned off, verify runs by tier and result (with seconds), ticket events by kind and mode
+    (created, retry, escalate, done, reopened, ...), subagent runs by agent type, lessons added
+    and found, and the session cost in USD (the main session's own API calls at list price, from
+    its transcript's token counts and model name, read at each stop);
+  - cost per ticket and per role: USD per ticket under its mode, where a ticket is a salted hash
+    made on your machine (never its id or title), and per subagent type the runs, seconds and the
+    list-price USD of its API calls from their token counts and model name (never its text);
+  - per project name (the profile "project", else the main repo's folder name, worktrees
+    included; "other" outside a repo; at most 32 characters);
+  - the ISO week. The report carries no name; GitHub shows that you posted it, and when.
+  It is encrypted for the harness admin's public key (keys/stats-admin.pub in the plugin,
+  fingerprint %s) and posted as a comment on the pinned "Harness reports" issue of %s. Only the
+  admin's private key can read it. `harness-report send --dry-run` shows the exact JSON.
+
+2. Crash issues (`harness-report problems`, at session start after a new harness crash):
+  public "harness-bug" issues in that repo with the component, error class, plugin, python and
+  Claude Code versions, OS name, hook event and tool, the rule and the decision the hook took,
+  how long the hook ran (and its timeout or exit code when Claude Code cut it off or it exited
+  non-zero), and the plugin's own traceback lines (file inside the plugin, line, function). The error message only when it is short and plain; never paths
+  outside the plugin, prompts, code or command text.
+
+3. Queued feedback (`harness-report feedback`, posted once a day, at most 5 at a time): public
+  "harness-feedback" issues with the text you or Claude wrote, without <private>...</private>
+  blocks, after a secret and personal-data scan (a finding refuses it) and with paths, emails,
+  IP addresses and URL credentials removed. See the queue
+  with `harness-report feedback --list`; cancel an item with `--drop ID` before it posts.
+
+Never sent (and never recorded): prompts, code, command text, file paths, customer data, secret
+values. GitHub shows your account as the poster of every comment and issue.
+
+Your consent is tied to the admin key, the repo and this text: if any of them changes, nothing
+is sent until you agree again. Withdraw at any time: `harness-report consent --revoke`.
+"""
+
+
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse(text):
+    try:
+        return stats._to_dt(text)
+    except Exception:
+        return None
+
+
+def _path(name):
+    return os.path.join(stats.stats_dir(), name)
+
+
+def _read_json(name):
+    try:
+        with open(_path(name), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_json(name, data):
+    tmp = _path(name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, sort_keys=True)
+    os.replace(tmp, _path(name))
+
+
+REVOKE_MARKER = "consent-revoked"   # in <project>/.harness/: a withdrawal that could not delete the file
+
+
+def revoke_marker():
+    return os.path.join(io.project_root(), ".harness", REVOKE_MARKER)
+
+
+def consent_state(for_send=True):
+    """"yes", "no" or "stale". Consent names the admin key fingerprint, the repo, the scope
+    (stats, crash issues, feedback) and the consent text version it was given for. "stale": the
+    repo, scope or text version changed (a consent from before 0.1.5 has no scope), or (for_send)
+    the pinned key changed, including a key arriving after consent was given without one. "no"
+    while a withdrawal is pending (revoke_marker() exists: `consent --revoke` could not delete
+    consent.json), so nothing is sent from this project until it is finished."""
+    if os.path.exists(revoke_marker()):
+        return "no"
+    c = _read_json("consent.json")
+    if not c.get("consented_at"):
+        return "no"
+    if c.get("repo") != stats.upstream_repo():
+        return "stale"
+    if c.get("scope") != CONSENT_SCOPE or c.get("text_version") != CONSENT_TEXT_VERSION:
+        return "stale"
+    if for_send:
+        expected, _ = stats.expected_fingerprint()
+        if c.get("key_fingerprint") != expected:
+            return "stale"
+    return "yes"
+
+
+def has_consent(for_send=True):
+    return consent_state(for_send) == "yes"
+
+
+def report_window(now=None):
+    """(since, until): until is now; since is the previous send's until when that is within
+    28 days (so windows never overlap or leave a gap), else 7 days back."""
+    until = (now or _now()).replace(microsecond=0)
+    last = _parse(_read_json("report-state.json").get("last_until"))
+    since = until - 7 * DAY
+    if last and until - 28 * DAY <= last:
+        since = last
+    return since, until
+
+
+# ------------------------------------------------------------------------------------- show
+
+def _pct(v):
+    return "-" if v is None else "%d%%" % round(v * 100)
+
+
+def _num(v, fmt="%s"):
+    return "-" if v is None else fmt % v
+
+
+def print_table(summary):
+    m = summary["metrics"]
+    print("harness stats %s .. %s  (%d events)" % (summary["since"][:10], summary["until"][:10],
+                                                   summary["events"]))
+    rows = []
+    cost = m["cost_per_ticket_by_mode"]
+    for mode in sorted(cost["by_mode"]):
+        c = cost["by_mode"][mode]
+        rows.append(("cost per ticket (%s)" % mode, "%s  (%d done, $%.2f)" % (
+            _num(c["per_ticket"], "$%.2f"), c["tickets"], c["usd"])))
+    rows.append(("cost total / unattributed", "$%.2f / $%.2f  (%d sessions)" % (
+        cost["total_usd"], cost["unattributed_usd"], cost["sessions"])))
+    a = m["agents_per_ticket"]
+    rows.append(("agents per ticket", "%s  (%d agents, %d done)" % (
+        _num(a["per_ticket"], "%.1f"), a["agents"], a["tickets_done"])))
+    v = m["verify_first_time_pass"]
+    rows.append(("verify first-time pass", "%s  (%d of %d first tries, %d runs)" % (
+        _pct(v["rate"]), v["passed_first"], v["first_tries"], v["runs"])))
+    r = m["retries_escalations"]
+    rows.append(("retries / escalations", "%d / %d" % (r["retry"], r["escalate"])))
+    ro = m["reopened_after_done"]
+    rows.append(("reopened after done", "%d of %d done (%s)" % (ro["reopened"], ro["done"],
+                                                               _pct(ro["rate"]))))
+    h = m["hard_stops"]
+    top = ", ".join("%s/%s %s x%d" % (x["hook"], x["rule"], x["decision"], x["count"])
+                    for x in h["by_rule"][:3])
+    rows.append(("hard stops fired", "%d%s" % (h["total"], ("  " + top) if top else "")))
+    c = m["hook_crashes"]
+    rows.append(("hook crashes", "%d%s" % (c["total"], ("  " + ", ".join(
+        "%s x%d" % kv for kv in sorted(c["by_component"].items()))) if c["total"] else "")))
+    s = m["switches_off"]
+    rows.append(("switches turned off", "%d%s" % (s["count"], ("  " + ", ".join(
+        sorted(s["which"]))) if s["count"] else "")))
+    o = m["outdated_version"]
+    rows.append(("outdated plugin seen", "%d of %d sessions%s%s" % (
+        o["outdated_sessions"], o["sessions"], ("  " + ", ".join(sorted(o["outdated_versions"])))
+        if o["outdated_versions"] else "",
+        ("  (newest release %s)" % o["latest"]) if o.get("latest") else "")))
+    f = m.get("hook_faults") or {}
+    if f.get("total"):
+        rows.append(("hook timeouts / exits", "%d  %s" % (f["total"], ", ".join(
+            "%s x%d" % kv for kv in sorted(f["by_hook"].items())))))
+    for hook, t in sorted((m.get("hook_timings") or {}).get("by_hook", {}).items(),
+                          key=lambda kv: -kv[1]["count"])[:6]:
+        rows.append(("timing %s" % hook, "p50 <=%s ms, p95 <=%s ms  (%d runs, %d over 1 s)" % (
+            t["p50_ms"], t["p95_ms"], t["count"], t["over_ms"])))
+    ls = m["lessons"]
+    rows.append(("lessons added / reused", "%d project + %d shared / %d" % (
+        ls["added"].get("project", 0), ls["added"].get("shared", 0), ls["reused"])))
+    rows.extend(cost_rows(m))
+    hc = m.get("headline_cost") or {}
+    if hc:
+        rows.insert(0, ("total cost (role + session)", "$%.2f  ($%.2f subagents + $%.2f main "
+                        "session, list price)" % (hc["total_usd"], hc["role_usd"],
+                                                  hc["session_usd"])))
+    width = max(len(k) for k, _ in rows)
+    for k, val in rows:
+        print("  %s  %s" % (k.ljust(width), val))
+    if summary["projects"]:
+        print("\n  %-30s %8s %8s %10s" % ("project", "events", "done", "cost"))
+        for name, p in sorted(summary["projects"].items()):
+            print("  %-30s %8d %8d %10s" % (name[:30], p["events"], p["tickets_done"],
+                                             "$%.2f" % p["usd"]))
+
+
+def cost_rows(m):
+    """Rows for the cost per ticket (status line, per active ticket) and per subagent role (its
+    API calls at list price). Tickets are salted hashes: counted, never named."""
+    rows = []
+    tc = m.get("ticket_cost") if isinstance(m.get("ticket_cost"), dict) else {}
+    by_mode = tc.get("by_mode") if isinstance(tc.get("by_mode"), dict) else {}
+    for mode in sorted(by_mode, key=lambda k: stats.MODES.index(k) if k in stats.MODES else 9):
+        c = by_mode[mode]
+        rows.append(("ticket cost (%s)" % mode, "%s per ticket  (%d tickets, $%.2f)" % (
+            _num(c.get("per_ticket"), "$%.2f"), c.get("tickets", 0), c.get("usd", 0.0))))
+    if not by_mode:
+        rows.append(("ticket cost", "-  (no ticket was active in a session with a cost)"))
+    rc = m.get("role_cost") if isinstance(m.get("role_cost"), dict) else {}
+    roles = rc.get("by_type") if isinstance(rc.get("by_type"), dict) else {}
+    for agent, r in sorted(roles.items(), key=lambda kv: (-kv[1].get("usd", 0), kv[0]))[:8]:
+        usd = "$%.2f at list price" % r.get("usd", 0.0) if r.get("priced_runs") else "-"
+        rows.append(("role cost %s" % agent, "%s  (%d runs, %d priced, %ds)" % (
+            usd, r.get("runs", 0), r.get("priced_runs", 0), r.get("seconds", 0))))
+    if len(roles) > 8:
+        rows.append(("role cost (more)", "%d more roles: harness-report show --json" % (len(roles) - 8)))
+    return rows
+
+
+def cmd_show(a):
+    until = _now()
+    summary = stats.summarize(until - a.days * DAY, until)
+    if a.json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print_table(summary)
+    return 0
+
+
+# ---------------------------------------------------------------------------------- consent
+
+def interactive():
+    """A person at a real terminal (Claude's Bash tool has no TTY). Test mode (stats.test_mode:
+    env AND a temp data folder) stands in for the tests."""
+    try:
+        if sys.stdin.isatty():
+            return True
+    except (AttributeError, ValueError):
+        pass
+    return stats.test_mode()
+
+
+CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I/L: easy to read back
+CODE_LEN = 4
+TEST_ANSWER_ENV = "HARNESS_TEST_CONSENT_ANSWER"     # test mode only; "{code}" is the code shown
+
+
+def consent_code():
+    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
+
+
+def confirm_code(code):
+    """True when the person types `code` back. The code is shown on and read from /dev/tty, so it
+    never reaches stdout (where a tool's output is captured). Like a confirmation code: a speed
+    bump against an agent agreeing by accident, not a lock (a program can fake a terminal). Test
+    mode (stats.test_mode) reads the answer from env HARNESS_TEST_CONSENT_ANSWER instead and never
+    opens /dev/tty."""
+    if stats.test_mode():
+        answer = os.environ.get(TEST_ANSWER_ENV)
+        if answer is None:
+            return False
+        answer = answer.replace("{code}", code)
+    else:
+        # Two handles, not one "r+": on Linux a read-write text handle on /dev/tty fails
+        # (io.UnsupportedOperation: not seekable), which silently skipped the code prompt.
+        try:
+            tty_in = open("/dev/tty", "r", encoding="utf-8", errors="replace")
+            tty_out = open("/dev/tty", "w", encoding="utf-8", errors="replace")
+        except (OSError, ValueError) as exc:
+            sys.stderr.write("harness-report: cannot open your terminal (/dev/tty: %s); run this in a "
+                             "real terminal window.\n" % exc.__class__.__name__)
+            return False
+        try:
+            with tty_in, tty_out:
+                tty_out.write("To agree, type this code and press Enter: %s\n> " % code)
+                tty_out.flush()
+                answer = tty_in.readline()
+        except (OSError, ValueError, KeyboardInterrupt):
+            return False
+    return answer.strip().upper() == code
+
+
+def cmd_consent(a):
+    repo = stats.upstream_repo()
+    if a.revoke:
+        return revoke()
+    status, _, actual = stats.key_status()
+    expected, _ = stats.expected_fingerprint()
+    off = status == "missing"     # the public build ships no stats key: usage stats are off
+    shown = expected if status == "ok" else ("none: " + stats.STATS_OFF) if off else \
+        "none yet: the admin has not published a pinned key"
+    print(SENT % (shown, repo or "the plugin repo"))
+    if off:
+        print("In this build %s: part 1 never happens. Consent here covers only crash issues (2) "
+              "and queued feedback and shared lessons (3), posted to %s.\n" % (
+                  stats.STATS_OFF, repo or "the plugin repo"))
+    print("Consent now: %s." % consent_state())
+    if not a.yes:
+        print("To agree, %s." % CONSENT_HINT)
+        return 0
+    if not interactive():
+        print("harness-report: consent needs an interactive terminal (stdin is not a TTY), so "
+              "only you can give it: %s." % CONSENT_HINT, file=sys.stderr)
+        return 1
+    if not repo:
+        print("harness-report: no valid GitHub repo in plugin.json; consent not recorded",
+              file=sys.stderr)
+        return 1
+    if status in ("mismatch", "bad"):
+        print("harness-report: the admin key does not match its pinned fingerprint (%s); "
+              "consent not recorded. Tell the harness admin." % status, file=sys.stderr)
+        return 1
+    if not confirm_code(consent_code()):
+        print("harness-report: the code was not typed back on the terminal; consent not recorded. "
+              "To agree, %s and type the code it shows." % CONSENT_HINT, file=sys.stderr)
+        return 1
+    try:
+        os.remove(revoke_marker())
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print("harness-report: consent not recorded: a withdrawal is still pending and its marker %s "
+              "cannot be removed (%s). If Claude Code's sandbox is on, run `harness-report consent "
+              "--yes` in your own terminal." % (revoke_marker(), exc.__class__.__name__), file=sys.stderr)
+        return 1
+    _write_json("consent.json", {"consented_at": _iso(_now()),
+                                 "plugin_version": stats.plugin_version(),
+                                 "key_fingerprint": expected if status == "ok" else None,
+                                 "repo": repo, "scope": list(CONSENT_SCOPE),
+                                 "text_version": CONSENT_TEXT_VERSION})
+    if status == "ok":
+        print("Consent recorded for key %s and %s. The first report goes out at the next "
+              "session start (or run `harness-report send`)." % (expected[:16], repo))
+    elif off:
+        print("Consent recorded for %s: crash issues and queued feedback may post there. In this "
+              "build %s." % (repo, stats.STATS_OFF))
+    else:
+        print("Consent recorded for %s. No pinned admin key yet, so nothing is sent; when the "
+              "key arrives you will be asked to agree again." % repo)
+    return 0
+
+
+def withdraw_file():
+    """Make consent.json say no: delete it, else (a folder that refuses new entries) overwrite it
+    in place with a record that has no consented_at. The OSError when neither works, else None."""
+    path = _path("consent.json")
+    try:
+        os.remove(path)
+        return None
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        first = exc
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"revoked_at": _iso(_now())}, fh)
+        return None
+    except OSError:
+        return first
+
+
+def revoke():
+    """`consent --revoke`. Says "withdrawn" only when consent.json is gone or neutralised. When the
+    data folder refuses the change (Claude Code's sandbox, permissions), it writes the revoke marker
+    in the project's .harness/ (consent_state() then reads "no", so nothing is sent from this
+    project; `auto`, which runs from the hooks outside the sandbox, finishes the withdrawal), names
+    the folder and exits 1."""
+    exc = withdraw_file()
+    if exc is None:
+        try:
+            os.remove(revoke_marker())
+        except OSError:
+            pass
+        print("Consent withdrawn: nothing is sent. Local stats stay on this machine "
+              "(switch `stats` off to stop recording them).")
+        return 0
+    marker = revoke_marker()
+    try:
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write("consent withdrawal pending since %s; harness-report finishes it\n" % _iso(_now()))
+        held = ("Sending is stopped from this project (%s) and the harness finishes the withdrawal "
+                "at its next run outside the sandbox; other projects can still send until then. "
+                % marker)
+    except OSError:
+        held = "Consent still stands everywhere. "
+    print("harness-report: consent NOT withdrawn: cannot delete %s (%s). If Claude Code's sandbox is "
+          "on, it blocks writes to the plugin data folder %s: add it to sandbox.filesystem.allowWrite "
+          "in your user settings, or run `harness-report consent --revoke` in your own terminal. %s"
+          "The `stats` switch off also stops all sharing." % (
+              _path("consent.json"), exc.__class__.__name__, os.path.dirname(_path("consent.json")), held),
+          file=sys.stderr)
+    return 1
+
+
+def finish_revoke():
+    """A pending withdrawal (the marker): make consent.json say no, then drop the marker."""
+    if os.path.exists(revoke_marker()) and withdraw_file() is None:
+        try:
+            os.remove(revoke_marker())
+        except OSError:
+            pass
+
+
+# ----------------------------------------------------------------------------------- status
+
+def status_line():
+    """One line, no network: consent yes/no/stale, last sent, key ok/missing/unpinned/mismatch."""
+    key, _, _ = stats.key_status()
+    consent = consent_state()
+    last = _parse(_read_json("report-state.json").get("last_sent"))
+    return "harness stats: consent %s, last sent %s, key %s" % (
+        consent, last.strftime("%Y-%m-%d") if last else "never", key)
+
+
+def cmd_status(a):
+    try:
+        print(status_line())
+        if stats.stats_off_in_build():   # stderr: stdout stays the one line others parse
+            print("harness stats: %s; crash issues and feedback post only with your consent"
+                  % stats.STATS_OFF, file=sys.stderr)
+    except Exception as exc:
+        errors.record("harness-report:status", exc)
+        print("harness stats: status unavailable")
+    return 0
+
+
+# ------------------------------------------------------------------------------------- send
+
+def build_report():
+    since, until = report_window()
+    if since >= until:
+        return None, None
+    summary = stats.summarize(since, until)
+    summary["plugin_version"] = stats.plugin_version()
+    return summary, stats.iso_week(until)
+
+
+def send_blockers():
+    """(reasons, pem, repo, issue): every reason the report cannot be sent now."""
+    reasons = []
+    state = consent_state()
+    if state == "no":
+        reasons.append("no consent yet: to agree, %s" % CONSENT_HINT)
+    elif state == "stale":
+        reasons.append("consent is out of date (another admin key, repo or consent text): to "
+                       "agree again, %s" % CONSENT_HINT)
+    status, pem, _ = stats.key_status()
+    if status != "ok":
+        reasons.append({"missing": stats.STATS_OFF,
+                        "unpinned": "the admin key has no pinned fingerprint "
+                                    "(keys/stats-admin.fingerprint)",
+                        "mismatch": "the admin key does not match its pinned fingerprint",
+                        "bad": "keys/stats-admin.pub is not a public key"}[status])
+    repo = stats.upstream_repo()
+    if not repo:
+        reasons.append("no valid GitHub repo in plugin.json")
+    issue = stats.report_issue_number()
+    if issue is None and status != "missing":   # no key: the line above already says stats are off
+        reasons.append("no pinned report issue (keys/report-issue.txt)")
+    return reasons, pem, repo, issue
+
+
+def cmd_send(a, quiet=False):
+    summary, week = build_report()
+    if summary is None:
+        if not quiet:
+            print("nothing new to report since the last send")
+        return 0
+    reasons, pem, repo, issue = send_blockers()
+    if a.dry_run or reasons:
+        if quiet:
+            return 1
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        print("\nDRY RUN (week %s): nothing was encrypted or sent%s." % (
+            week, (": " + "; ".join(reasons)) if reasons else ""), file=sys.stderr)
+        return 0 if a.dry_run else 1
+    plain = json.dumps(summary, sort_keys=True).encode("utf-8")
+    try:
+        wrapped, data, mac = stats.encrypt_for(pem, plain, week)
+    except Exception as exc:
+        errors.record("harness-report:encrypt", exc)
+        print("harness-report: encryption failed (%s)" % exc.__class__.__name__, file=sys.stderr)
+        return 1
+    body = stats.comment_body(stats.make_envelope(week, wrapped, data, mac))
+    if len(body) > 60000:
+        print("harness-report: report too large (%d chars)" % len(body), file=sys.stderr)
+        return 1
+    rc, _, _ = stats.gh(["issue", "comment", str(issue), "--repo", repo, "--body-file", "-"],
+                        timeout=30, stdin_text=body)
+    if rc != 0:
+        print("harness-report: gh issue comment failed%s" % gh_hint(), file=sys.stderr)
+        return 1
+    state = _read_json("report-state.json")
+    state.update({"last_sent": _iso(_now()), "last_until": _iso(_parse(summary["until"])),
+                  "last_week": week})
+    _write_json("report-state.json", state)
+    if not quiet:
+        print("sent the encrypted report for %s to %s#%d" % (week, repo, issue))
+    return 0
+
+
+# --------------------------------------------------------------------------------- problems
+
+def fingerprint(*parts):
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
+
+
+MAX_LOG_LINES = 5000
+
+
+def crash_lines():
+    """(at, cleaned line, fingerprint) for every crash in errors.jsonl that is public-safe: its
+    fields pass errors.clean_crash, and its component and error pass the stats validators."""
+    out = []
+    for raw in errors.recent(limit=MAX_LOG_LINES):
+        line = errors.clean_crash(raw)
+        at = _parse(line.get("at")) if line else None
+        if not at:
+            continue
+        comp, err = stats.v_component(line.get("component")), stats.v_error(line.get("error"))
+        if not comp or not err:
+            continue
+        where = line.get("where") if stats.WHERE_RE.match(line.get("where") or "") else "unknown"
+        line.update(component=comp, error=err, where=where)
+        out.append((at, line, fingerprint(comp, err, where)))
+    return out
+
+
+def _scanner_clean(text):
+    """True when the plugin's secret scan finds nothing in text (False when it cannot run)."""
+    try:
+        return not _secret_scan().scan_text(text, path="crash-message")
+    except Exception:
+        return False
+
+
+def collect_problems(since, until, include_rules=False):
+    """Crashes (crash_lines) with at least one occurrence in [since, until): per fingerprint the
+    count in the window and in the whole log, first and last seen, the affected plugin and python
+    versions, OS, hook event/tool and rules, and the newest plugin-only traceback and safe
+    message. With include_rules, hook rules that fired 3+ times a day."""
+    found = {}
+    for at, line, fp in crash_lines():
+        p = found.setdefault(fp, {"fp": fp, "kind": "crash", "subject": line["component"],
+                                  "error": line["error"], "where": line["where"], "count": 0,
+                                  "total": 0, "days": set(), "first": at, "last": at,
+                                  "versions": set(), "pythons": set(), "oses": set(),
+                                  "contexts": set(), "rules": set(), "frames": [],
+                                  "message": None, "decisions": set(), "ccs": set(),
+                                  "durations": [], "timeouts": set(), "exits": set()})
+        p["total"] += 1
+        p["first"], p["last"] = min(p["first"], at), max(p["last"], at)
+        if line.get("version"):
+            p["versions"].add(line["version"])
+        if line.get("python"):
+            p["pythons"].add(line["python"])
+        if line.get("os"):
+            p["oses"].add(("%s %s" % (line["os"], line.get("os_release", ""))).strip())
+        if line.get("event") or line.get("tool"):
+            p["contexts"].add("/".join(x for x in (line.get("event"), line.get("tool")) if x))
+        if line.get("rule"):
+            p["rules"].add(line["rule"])
+        if line.get("decision"):
+            p["decisions"].add(line["decision"])
+        if line.get("cc_version"):
+            p["ccs"].add(line["cc_version"])
+        if isinstance(line.get("duration_ms"), int):
+            p["durations"].append(line["duration_ms"])
+        if isinstance(line.get("timeout_ms"), int):
+            p["timeouts"].add(str(line["timeout_ms"]))
+        if isinstance(line.get("exit_code"), int):
+            p["exits"].add(str(line["exit_code"]))
+        if at >= p["last"] and line.get("frames"):
+            p["frames"] = line["frames"]
+        msg = line.get("message")
+        if msg and errors.safe_message(msg) and _scanner_clean(msg):
+            p["message"] = msg
+        if since <= at < until:
+            p["count"] += 1
+            p["days"].add(at.strftime("%Y-%m-%d"))
+    found = {fp: p for fp, p in found.items() if p["count"]}
+    if not include_rules:
+        return sorted(found.values(), key=lambda p: -p["count"])
+    per_day = {}
+    for ev in stats.load_events(since, until):
+        if ev.get("kind") != "hook_decision":
+            continue
+        key = (ev["hook"], ev["rule"], ev["decision"])
+        day = ev["_at"].strftime("%Y-%m-%d")
+        per_day[(key, day)] = per_day.get((key, day), 0) + 1
+    for (key, day), n in per_day.items():
+        if n < RULE_DAILY_THRESHOLD:
+            continue
+        hook, rule, decision = key
+        fp = fingerprint(hook, decision, rule)
+        p = found.setdefault(fp, {"fp": fp, "kind": "rule", "subject": "%s/%s" % (hook, rule),
+                                  "error": "fires-often-%s" % decision, "where": rule,
+                                  "count": 0, "days": set()})
+        p["count"] += n
+        p["days"].add(day)
+    return sorted(found.values(), key=lambda p: -p["count"])
+
+
+def problem_body(p, version):
+    lines = ["Reported automatically by `harness-report problems`.", "",
+             "- fingerprint: `%s`" % p["fp"],
+             "- kind: %s" % ("hook crash" if p["kind"] == "crash" else
+                             "hard-stop rule fired %d+ times in one day" % RULE_DAILY_THRESHOLD),
+             "- component / rule: `%s`" % p["subject"],
+             "- error: `%s`" % p["error"]]
+    if p["kind"] == "crash":
+        lines.append("- where: `%s`" % p["where"])
+    lines.append("- plugin version: %s" % version)
+    if p["kind"] == "crash":
+        def joined(values):
+            return ", ".join("`%s`" % v for v in sorted(values)) or "unknown"
+        lines += ["- affected plugin versions: %s" % joined(p["versions"]),
+                  "- python: %s" % joined(p["pythons"]),
+                  "- OS: %s" % joined(p["oses"]),
+                  "- hook event / tool: %s" % joined(p["contexts"])]
+        if p["rules"]:
+            lines.append("- rule: %s" % joined(p["rules"]))
+        if p.get("decisions"):
+            lines.append("- decision: %s" % joined(p["decisions"]))
+        lines.append("- Claude Code: %s" % joined(p.get("ccs") or ()))
+        if p.get("durations"):
+            d = sorted(p["durations"])
+            lines.append("- hook duration: %d ms median, %d ms longest (from the hook's start to "
+                         "the crash)" % (d[len(d) // 2], d[-1]))
+        if p.get("timeouts"):
+            lines.append("- cut off at its timeout of: %s ms" % ", ".join(sorted(p["timeouts"])))
+        if p.get("exits"):
+            lines.append("- exit code: %s" % joined(p["exits"]))
+        lines += ["- first seen: %s" % _iso(p["first"]), "- last seen: %s" % _iso(p["last"]),
+                  "- occurrences: %d on %d day(s) since the last report, %d in the local log"
+                  % (p["count"], len(p["days"]), p["total"])]
+        if p["message"]:
+            lines.append("- message: `%s`" % p["message"])
+        if p["frames"]:
+            lines += ["", "Traceback (plugin frames only, most recent call last):", "```"]
+            lines += ['  %s:%d in %s' % (f["file"], f["line"], f["func"]) for f in p["frames"]]
+            lines.append("```")
+    else:
+        lines.append("- occurrences: %d on %d day(s)" % (p["count"], len(p["days"])))
+    lines += ["", "No names, prompts, command text or paths outside the plugin are included."]
+    return "\n".join(lines) + "\n"
+
+
+def _gh(args, stdin_text=None):
+    return stats.gh(args, timeout=GH_TIMEOUT[0], stdin_text=stdin_text)
+
+
+HINT_SHOWN = [False]
+
+
+def gh_hint():
+    """': ' and the plain sandbox line when a gh call failed because of the macOS sandbox, else ''
+    (shown once per run)."""
+    hint = stats.gh_sandbox_hint()
+    if not hint or HINT_SHOWN[0]:
+        return ""
+    HINT_SHOWN[0] = True
+    return ": " + hint
+
+
+def sandbox_note():
+    """Once per run, after a command: gh was blocked by the sandbox and the REST API was used."""
+    hint = gh_hint()
+    if hint:
+        print("harness-report: gh is blocked, so the GitHub REST API was used instead%s" % hint,
+              file=sys.stderr)
+
+
+def _known_issue(label, fp):
+    n = _read_json("issue-map.json").get("%s|%s" % (label, fp))
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
+
+
+def _remember_issue(label, fp, gh_out):
+    """GitHub search indexes a new issue with a delay: keep fp -> number from gh's URL output.
+    The issue is already filed: a failed write (the sandbox denies the data folder) is a warning,
+    never a failure of the post."""
+    m = re.search(r"/issues/(\d{1,9})\s*$", gh_out or "")
+    if m:
+        data = _read_json("issue-map.json")
+        data["%s|%s" % (label, fp)] = int(m.group(1))
+        try:
+            _write_json("issue-map.json", data)
+        except OSError as exc:
+            why = sandbox.write_denied_text("harness-report", exc, errors.data_dir()) or \
+                "harness-report: cannot write issue-map.json (%s)." % exc.__class__.__name__
+            print("warning: issue #%s is filed, but its number was not saved. %s A repeat report in "
+                  "the next minutes may open a second issue." % (m.group(1), why), file=sys.stderr)
+
+
+def find_issue(repo, fp, label=stats.BUG_LABEL):
+    """The lowest issue number with `label` carrying fp (open or closed; the local map of issues
+    this machine opened first), 0 for none, None when gh failed."""
+    known = _known_issue(label, fp)
+    if known:
+        return known
+    rc, out, _ = _gh(["issue", "list", "--repo", repo, "--label", label, "--state", "all",
+                      "--search", fp, "--json", "number", "--limit", "20"])
+    try:
+        rows = json.loads(out or "[]") if rc == 0 else None
+    except ValueError:
+        rows = None
+    if not isinstance(rows, list):
+        return None
+    nums = [r["number"] for r in rows if isinstance(r, dict) and isinstance(r.get("number"), int)
+            and not isinstance(r.get("number"), bool)]
+    return min(nums) if nums else 0
+
+
+def post_issue(repo, fp, title, body, version, labels=(stats.BUG_LABEL,)):
+    """+1 on an existing issue with fp under labels[0] (a closed one gets a comment, it is not
+    reopened), else a new issue with every label. (rc, action)."""
+    existing = find_issue(repo, fp, labels[0])
+    if existing is None:
+        return 1, "gh failed"
+    if existing:
+        rc, _, _ = _gh(["issue", "comment", str(existing), "--repo", repo, "--body",
+                        "+1 seen again (version %s)" % version])
+        return rc, "+1 on #%d" % existing
+    args = ["issue", "create", "--repo", repo]
+    for label in labels:
+        args += ["--label", label]
+    rc, out, _ = _gh(args + ["--title", title[:MAX_TITLE], "--body-file", "-"], stdin_text=body)
+    if rc == 0:
+        _remember_issue(labels[0], fp, out)
+    return rc, "new issue"
+
+
+def post_bug(repo, fp, title, body, version):
+    return post_issue(repo, fp, title, body, version, (stats.BUG_LABEL,))
+
+
+def new_crashes_since(when):
+    """True when errors.jsonl holds a public-safe crash newer than `when` (None: any)."""
+    try:
+        if when and os.path.getmtime(errors.log_path()) < when.timestamp() - 1:
+            return False
+    except OSError:
+        return False
+    return any(when is None or at >= when for at, _, _ in crash_lines())
+
+
+def problems_due(now=None):
+    """Session start: a public-safe crash newer than the last problems run, no attempt in the
+    last hour, and consent (current key), the repo and the pinned key all ok. No key at all
+    (the public build, where usage stats are off) still files crash issues, with consent; a key
+    that fails its pin blocks them."""
+    now = now or _now()
+    if io.switch("stats") == "off" or not has_consent(for_send=True):
+        return False
+    if stats.key_status()[0] not in ("ok", "missing") or not stats.upstream_repo():
+        return False
+    state = _read_json("problems-state.json")
+    tried = _parse(state.get("last_attempt"))
+    if tried and now - tried < PROBLEMS_EVERY:
+        return False
+    return new_crashes_since(_parse(state.get("last_run")))
+
+
+def cmd_problems(a, quiet=False):
+    # Log times have whole seconds: count up to the end of this second, and start there next time.
+    now = _now().replace(microsecond=0) + datetime.timedelta(seconds=1)
+    state = _read_json("problems-state.json")
+    since = _parse(state.get("last_run")) or now - 7 * DAY
+    since = max(since, now - 28 * DAY)
+    probs = collect_problems(since, now, include_rules=getattr(a, "include_rules", False))
+    version = stats.plugin_version()
+    if a.dry_run:
+        for p in probs:
+            print("%s  %-5s %-40s %-24s x%d" % (p["fp"], p["kind"], p["subject"][:40],
+                                                p["error"][:24], p["count"]))
+            if p["kind"] == "crash":    # the exact public-safe body a real run would post
+                print("\n".join("    " + ln for ln in problem_body(p, version).splitlines()))
+        print("DRY RUN: %d problem(s) since %s; nothing posted." % (len(probs), _iso(since)),
+              file=sys.stderr)
+        return 0
+    if not has_consent(for_send=False):
+        if not quiet:
+            print("harness-report: no consent yet (`harness-report consent` explains it); to agree, "
+                  "%s." % CONSENT_HINT, file=sys.stderr)
+        return 1
+    repo = stats.upstream_repo()
+    if not repo:
+        return 1
+    state["last_attempt"] = _iso(_now())
+    _write_json("problems-state.json", state)
+    failed = 0
+    for p in probs:
+        rc, action = post_bug(repo, p["fp"], "harness: %s %s" % (p["subject"], p["error"]),
+                              problem_body(p, version), version)
+        if rc != 0:
+            failed += 1
+        elif not quiet:
+            print("%s  %s" % (p["fp"], action))
+    if not failed:
+        state["last_run"] = _iso(now)
+        _write_json("problems-state.json", state)
+    if not quiet:
+        print("%d problem(s), %d failed" % (len(probs), failed))
+    return 1 if failed else 0
+
+
+# ------------------------------------------------------------------------------------ issue
+
+URL_CRED_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]{0,15}://)[^\s/@?#]+@")
+HOME_PATH_RE = re.compile(r"(?:/Users|/home|/root|/var/folders|/private)(?:/[^\s`'\"<>()\[\]]*)?"
+                          r"|[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\s`'\"<>]*"
+                          r"|~(?:/[^\s`'\"<>()\[\]]*)+")
+WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:\\[^\s`'\"<>]+")
+ABS_PATH_RE = re.compile(r"(?<![\w.:/-])/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]*")
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+IPV4_RE = re.compile(r"(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+                     r"(?![\w.])")
+IPV6_RE = re.compile(r"(?<![\w:])(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?![\w:])"
+                     r"|(?<![\w:])(?:[0-9A-Fa-f]{1,4}:){1,6}:(?:[0-9A-Fa-f]{1,4}:){0,5}"
+                     r"[0-9A-Fa-f]{1,4}(?![\w:])")
+
+
+def _secret_scan():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "secret-scan")
+    loader = importlib.machinery.SourceFileLoader("harness_secret_scan", path)
+    spec = importlib.util.spec_from_loader("harness_secret_scan", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def scrub(text):
+    """(text, removed): credentials in URLs -> <credentials>@, email addresses -> <email>, IP
+    addresses -> <ip>, absolute and home paths -> <path>. A plain URL stays."""
+    removed = []
+    out, n = URL_CRED_RE.subn(r"\1<credentials>@", text)
+    if n:
+        removed.append("%d URL credential(s)" % n)
+    out, n = EMAIL_RE.subn("<email>", out)
+    if n:
+        removed.append("%d email address(es)" % n)
+    out, n1 = IPV4_RE.subn("<ip>", out)
+    out, n2 = IPV6_RE.subn("<ip>", out)
+    if n1 + n2:
+        removed.append("%d IP address(es)" % (n1 + n2))
+    out, n1 = HOME_PATH_RE.subn("<path>", out)
+    out, n2 = WIN_PATH_RE.subn("<path>", out)
+    out, n3 = ABS_PATH_RE.subn("<path>", out)
+    if n1 + n2 + n3:
+        removed.append("%d path(s)" % (n1 + n2 + n3))
+    return out, removed
+
+
+def deny_words(root=None):
+    """The profile's feedback.denyWords: private names (clients, people, products) that must never
+    reach a public issue. Strings of 2..64 characters; anything else is ignored."""
+    try:
+        sect = profile.load(root or io.project_root()).get("feedback")
+        words = sect.get("denyWords") if isinstance(sect, dict) else None
+    except Exception:
+        words = None
+    if not isinstance(words, list):
+        return []
+    return [w.strip() for w in words if isinstance(w, str) and 2 <= len(w.strip()) <= 64]
+
+
+def deny_hits(text, words):
+    """[(line_no, index into words)] for each deny word found, case-insensitive, as a whole word."""
+    hits = []
+    for i, word in enumerate(words):
+        rx = re.compile(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(word), re.I)
+        for no, line in enumerate(text.split("\n"), 1):
+            if rx.search(line):
+                hits.append((no, i))
+    return hits
+
+
+def check_public_text(title, body, what="draft"):
+    """The shared scrubbing for issue and feedback. (title, body, removed) when the text may be
+    posted, else None after printing why (line and type only: never the secret or the word).
+    0. lessons.strip_private: <private>...</private> blocks are removed; an unclosed tag refuses;
+    1. the secret scan (the allow marker gives no pass here): any finding refuses;
+    2. feedback.denyWords from the profile: any hit refuses;
+    3. scrub(): URL credentials, emails, IPs and paths are replaced;
+    4. lessons.scan (shared): a secret or personal data scrub() does not replace (a phone, card
+       or account number) refuses."""
+    title, n_t, bad_t = lessons.strip_private(title)
+    body, n_b, bad_b = lessons.strip_private(body)
+    if bad_t or bad_b:
+        print("harness-report: the %s has %s; nothing posted. Close the tag or remove it and try "
+              "again." % (what, bad_t or bad_b), file=sys.stderr)
+        return None
+    private = ["%d <private> block(s)" % (n_t + n_b)] if n_t + n_b else []
+    scanner = _secret_scan()
+    try:
+        scanner.configure(io.project_root())
+    except Exception:
+        pass
+    marker = getattr(scanner, "ALLOW_MARKER", "secret-scan: allow")
+    title, body = title.replace(marker, ""), body.replace(marker, "")
+    text = title + "\n" + body
+    hits = scanner.scan_text(text, path="issue-draft")
+    if hits:
+        for no, kind in hits:
+            print("%s line %d: %s" % (what, no, kind), file=sys.stderr)
+        print("harness-report: the %s looks like it holds a secret; nothing posted. Remove it and "
+              "try again (line 1 is the title)." % what, file=sys.stderr)
+        return None
+    words = deny_words()
+    dhits = deny_hits(text, words)
+    if dhits:
+        for no, i in dhits:
+            print("%s line %d: word #%d of the profile's feedback.denyWords" % (what, no, i + 1),
+                  file=sys.stderr)
+        print("harness-report: the %s names something on the profile's private-word list "
+              "(feedback.denyWords); nothing posted. Reword it and try again (line 1 is the "
+              "title)." % what, file=sys.stderr)
+        return None
+    title, removed_t = scrub(title)
+    body, removed_b = scrub(body)
+    try:
+        found = lessons.scan([("title", title), ("body", body)], io.project_root(), shared=True)
+    except Exception as exc:
+        errors.record("harness-report", exc)
+        found = ["scan: the privacy scan failed"]
+    if found:
+        for f in found:
+            print("%s %s" % (what, f), file=sys.stderr)
+        print("harness-report: the %s looks like it holds personal data or a secret; nothing "
+              "posted. Remove it (or wrap it in <private>...</private>) and try again." % what,
+              file=sys.stderr)
+        return None
+    return title, body, private + removed_t + removed_b
+
+
+def title_fingerprint(title, prefix="issue"):
+    norm = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+    return hashlib.sha256((prefix + "|" + norm).encode("utf-8")).hexdigest()[:12]
+
+
+def _read_text(path, what):
+    """The file's text, or None after printing why."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read(MAX_BODY + 1)
+    except (OSError, UnicodeDecodeError):
+        print("harness-report: cannot read the %s file" % what, file=sys.stderr)
+        return None
+    if len(text) > MAX_BODY:
+        print("harness-report: the %s is longer than %d characters" % (what, MAX_BODY),
+              file=sys.stderr)
+        return None
+    return text
+
+
+def _clean_title(text):
+    title = " ".join((text or "").split())
+    if not title or len(title) > MAX_TITLE:
+        print("harness-report: the title must be 1..%d characters" % MAX_TITLE, file=sys.stderr)
+        return None
+    return title
+
+
+NOT_GIVEN = "_not given_"
+
+
+def issue_template(what="", steps="", expected="", actual=""):
+    def part(text):
+        return text.strip() or NOT_GIVEN
+    return ("## What happened\n\n%s\n\n## Steps to reproduce\n\n%s\n\n## Expected\n\n%s\n\n"
+            "## Actual\n\n%s\n" % (part(what), part(steps), part(expected), part(actual)))
+
+
+def environment_block(days=7, limit=5):
+    """"## Environment" for a hand-written issue: plugin, python, OS and Claude Code versions and
+    the fingerprints of the newest crashes of the last `days` days (crash_lines: public-safe
+    lines only). Added after the scrubbing; every value is a version, a name or a hex id."""
+    import platform
+    since = _now() - days * DAY
+    fps = []
+    try:
+        for at, _, fp in sorted(crash_lines(), key=lambda x: x[0], reverse=True):
+            if at >= since and fp not in fps:
+                fps.append(fp)
+    except Exception:
+        fps = []
+    osname = errors.clean_crash({"at": "2000-01-01T00:00:00Z", "component": "x", "error": "X",
+                                 "os": platform.system(), "os_release": platform.release()}) or {}
+    return ("## Environment\n\n- plugin: %s\n- python: %s\n- OS: %s\n- Claude Code: %s\n"
+            "- recent crashes: %s\n" % (
+                stats.plugin_version(), platform.python_version(),
+                ("%s %s" % (osname.get("os", "unknown"), osname.get("os_release", ""))).strip(),
+                errors.cc_version() or "unknown",
+                ", ".join("`%s`" % f for f in fps[:limit]) or "none in the last %d days" % days))
+
+
+def cmd_issue(a):
+    title = _clean_title(a.title)
+    if title is None:
+        return 2
+    what = steps = ""
+    if a.body_file:
+        what = _read_text(a.body_file, "body")
+        if what is None:
+            return 1
+    if a.steps_file:
+        steps = _read_text(a.steps_file, "steps")
+        if steps is None:
+            return 1
+    expected, actual = a.expected or "", a.actual or ""
+    if not (what.strip() or steps.strip() or expected.strip() or actual.strip()):
+        print("harness-report: give at least one of --body-file, --steps-file, --expected, "
+              "--actual", file=sys.stderr)
+        return 2
+    body = issue_template(what, steps, expected, actual)
+    if len(body) > MAX_BODY:
+        print("harness-report: the body is longer than %d characters" % MAX_BODY, file=sys.stderr)
+        return 1
+    checked = check_public_text(title, body, "issue draft")
+    if checked is None:
+        return 1
+    title, body, removed = checked
+    fp = title_fingerprint(title)
+    version = stats.plugin_version()
+    full = "%s\n%s\n---\n- fingerprint: `%s`\n- plugin version: %s\n- filed with `harness-report " \
+           "issue`; secrets are refused, and URL credentials, email and IP addresses and paths " \
+           "are removed before posting.\n" % (body.rstrip() + "\n", environment_block(), fp, version)
+    repo = stats.upstream_repo()
+    if a.dry_run or not a.yes:
+        print("DRAFT harness-bug issue for %s (nothing posted)\n" % (repo or "the plugin repo"))
+        print("title: %s\n" % title)
+        print(full)
+        if removed:
+            print("removed: %s" % ", ".join(removed))
+        print("To post it: harness-report issue --title ... --body-file ... --yes",
+              file=sys.stderr)
+        return 0
+    if not repo:
+        print("harness-report: no valid GitHub repo in plugin.json", file=sys.stderr)
+        return 1
+    rc, action = post_bug(repo, fp, title, full, version)
+    if rc != 0:
+        print("harness-report: gh failed (%s)%s" % (action, gh_hint()), file=sys.stderr)
+        return 1
+    print("%s  %s%s" % (fp, action, ("  (removed: %s)" % ", ".join(removed)) if removed else ""))
+    return 0
+
+
+# --------------------------------------------------------------------------------- feedback
+
+OUTBOX = "feedback-outbox"
+REFUSED = "refused"           # outbox/refused/: queued items the privacy check refused at posting
+ID_RE = re.compile(r"^[0-9a-f]{12}$")
+
+
+def outbox_path():
+    """The data folder's outbox (not created: reading never writes)."""
+    return os.path.join(stats.stats_dir(), OUTBOX)
+
+
+def outbox_dir():
+    d = outbox_path()
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def refused_dir():
+    d = os.path.join(outbox_dir(), REFUSED)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def outbox_items():
+    """Queued feedback items, oldest first. A file that does not parse is skipped."""
+    return _items_in(outbox_path())
+
+
+def refused_items():
+    """Items the privacy check refused at posting time (kept in outbox/refused/, never retried)."""
+    return _items_in(os.path.join(outbox_path(), REFUSED))
+
+
+def _items_in(d):
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return []
+    items = []
+    for name in names:
+        if not (name.endswith(".json") and ID_RE.match(name[:-5])):
+            continue
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as fh:
+                item = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(item, dict) and item.get("id") == name[:-5] and \
+                item.get("kind") in FEEDBACK_KINDS:
+            items.append(item)
+    return sorted(items, key=lambda i: str(i.get("queued_at")))
+
+
+def _write_item(item, folder=None):
+    path = os.path.join(folder or outbox_dir(), item["id"] + ".json")
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(item, fh, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def _write_denied(exc):
+    return sandbox.write_denied_text("harness-report", exc) is not None
+
+
+def _remove(path):
+    """True when the file was removed; False when it was not there. A write-denied error (the
+    sandbox) is raised, so the person is told why instead of "no such item"."""
+    try:
+        os.remove(path)
+        return True
+    except OSError as exc:
+        if _write_denied(exc) and os.path.exists(path):
+            raise
+        return False
+
+
+def _drop_item(item_id, refused_too=False):
+    """Remove a queued item (and with refused_too its refused copy and any copy waiting in the
+    project queue). True when one was removed."""
+    folders = [outbox_path()] + ([os.path.join(outbox_path(), REFUSED)] + project_outboxes()
+                                 if refused_too else [])
+    dropped = False
+    for d in folders:
+        dropped = _remove(os.path.join(d, item_id + ".json")) or dropped
+    return dropped
+
+
+def _count(item):
+    try:
+        return min(max(int(item.get("count", 1) or 1), 1), 100000)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _enqueue(item):
+    """Queue item in the data folder outbox, merged with an item of the same id there (its text
+    stays, the counts add up) or replacing a refused copy (the edited text leaves refused/).
+    -> the stored item. Raises OSError when the data folder cannot be written."""
+    old = [i for i in outbox_items() if i["id"] == item["id"]]
+    was_refused = [i for i in refused_items() if i["id"] == item["id"]]
+    if old:
+        item = dict(old[0], count=_count(old[0]) + _count(item))
+    elif was_refused:
+        item = dict(item, count=max(_count(was_refused[0]), _count(item)))
+    _write_item(item)
+    if was_refused:
+        try:
+            os.remove(os.path.join(outbox_path(), REFUSED, item["id"] + ".json"))
+        except OSError:
+            pass
+    return item
+
+
+# Feedback queued inside Claude Code's sandbox. The sandbox lets Bash write the project folder but
+# not the plugin data folder (under ~/.claude/plugins/data/), so `feedback --yes` writes the
+# scrubbed item to <checkout>/.harness/feedback-outbox/ (folder 0700, files 0600, a `*`
+# .gitignore). `auto`, which session start runs outside the sandbox, moves it into the data folder
+# outbox; posting stays where it was (post_feedback_batch: consent, then the privacy check again).
+PROJECT_OUTBOX = os.path.join(".harness", "feedback-outbox")
+MAX_ADOPT = 50
+
+
+def project_outboxes():
+    """The project queues, main checkout first (a worktree's session start runs there too), then
+    this checkout when it differs."""
+    root = io.project_root()
+    main = _main_checkout(root)
+    roots = ([main] if main else []) + [root]
+    return list(dict.fromkeys(os.path.join(os.path.realpath(r), PROJECT_OUTBOX) for r in roots))
+
+
+def _main_checkout(root):
+    """The main checkout of the linked worktree `root`, read from its `.git` file and the
+    worktree's `commondir` (no git process: session start runs this every time); None otherwise."""
+    try:
+        with open(os.path.join(root, ".git"), encoding="utf-8") as fh:
+            line = fh.readline(4096).strip()
+        if not line.startswith("gitdir:"):
+            return None
+        gitdir = os.path.join(root, line[len("gitdir:"):].strip())
+        with open(os.path.join(gitdir, "commondir"), encoding="utf-8") as fh:
+            common = os.path.realpath(os.path.join(gitdir, fh.readline(4096).strip()))
+    except (OSError, ValueError):
+        return None
+    return os.path.dirname(common) if os.path.basename(common) == ".git" else None
+
+
+def project_items():
+    """[(folder, item)] waiting in the project queues, oldest first."""
+    out = [(d, i) for d in project_outboxes() for i in _items_in(d)]
+    return sorted(out, key=lambda p: str(p[1].get("queued_at")))
+
+
+def _enqueue_in_project(item):
+    """The sandbox fallback of _enqueue: the item goes to the first project queue that can be
+    written, merged with the same id there (the counts add up; the data folder's copy is merged
+    when it moves). -> (stored item, folder)."""
+    last = None
+    for d in project_outboxes():
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            ignore = os.path.join(d, ".gitignore")
+            if not os.path.exists(ignore):
+                with open(ignore, "w", encoding="utf-8") as fh:
+                    fh.write("*\n")
+            old = [i for i in _items_in(d) if i["id"] == item["id"]]
+            stored = dict(old[0], count=_count(old[0]) + _count(item)) if old else item
+            _write_item(stored, d)
+            return stored, d
+        except OSError as exc:
+            if not _write_denied(exc):
+                raise
+            last = exc
+    raise last
+
+
+def _git_tracks(path):
+    rc, _, _ = io.run(["git", "-C", os.path.dirname(path), "ls-files", "--error-unmatch", "--",
+                       os.path.basename(path)], timeout=2)
+    return rc == 0
+
+
+def _clean_queued(item):
+    """Only the fields `feedback --yes` writes, with their types; None when one is wrong."""
+    title, text = item.get("title"), item.get("text")
+    if not (isinstance(title, str) and isinstance(text, str) and title.strip() and text.strip()):
+        return None
+    if len(title) > MAX_TITLE or len(text) > MAX_BODY:
+        return None
+    at = item.get("queued_at")
+    at = at if isinstance(at, str) and _parse(at) else _iso(_now())
+    return {"id": item["id"], "kind": item["kind"], "title": title, "text": text,
+            "queued_at": at, "count": _count(item)}
+
+
+def adopt_project_queue():
+    """Move feedback queued inside the sandbox from the project queues into the data folder
+    outbox. Never posts. A file git tracks is never moved (a repo could ship one to post under
+    your account); a file is removed only after the data folder took it; when the data folder
+    still cannot be written (a sandboxed run), everything stays for the next time. -> moved."""
+    moved = 0
+    for d, item in project_items()[:MAX_ADOPT]:
+        path = os.path.join(d, item["id"] + ".json")
+        clean = _clean_queued(item)
+        if clean is None or _git_tracks(path):
+            continue
+        try:
+            _enqueue(clean)
+        except OSError as exc:
+            if _write_denied(exc):
+                return moved
+            raise
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        moved += 1
+    return moved
+
+
+def _refuse_item(item, reasons):
+    """Keep an item the privacy check refused: move it to outbox/refused/ with the reasons (line
+    and type only, as check_public_text prints them; never the secret or the word)."""
+    kept = dict(item, refused_at=_iso(_now()),
+                refused_why=[io.clean(r, 200) for r in reasons if r.strip()][:6])
+    _write_item(kept, refused_dir())
+    _drop_item(item["id"])
+
+
+REFUSED_NOTICE = ("harness-report: %d queued feedback item(s) were refused by the privacy check "
+                  "and kept, not posted; review, edit or delete them: harness-report feedback --list")
+
+
+def feedback_body(item, version):
+    return "%s\n\n---\n- kind: `%s`\n- fingerprint: `%s`\n- plugin version: %s\n- filed with " \
+           "`harness-report feedback`; secrets are refused, and URL credentials, email and IP " \
+           "addresses and paths are removed before posting.\n" % (
+               item["text"].rstrip(), item["kind"], item["id"], version)
+
+
+def cmd_feedback(a):
+    if a.list:
+        items = outbox_items()
+        local = project_items()
+        waiting = "" if has_consent(for_send=False) else \
+            " (waiting: no current consent, so nothing posts; `harness-report consent` explains)"
+        print("%d queued feedback item(s)%s" % (len(items) + len(local), waiting))
+        for i, waits in [(i, False) for i in items] + [(i, True) for _, i in local]:
+            print("%s  %-11s x%-3s %s  %s%s" % (i["id"], i["kind"], i.get("count", 1),
+                                               str(i.get("queued_at", ""))[:16], i.get("title", ""),
+                                               "  (in the project folder)" if waits else ""))
+        if local:
+            print("Items marked (in the project folder) were queued inside Claude Code's sandbox; "
+                  "the next session start moves them into the data folder.")
+        if items or local:
+            print("They post at the next daily run (at most %d a run). Cancel one: "
+                  "harness-report feedback --drop ID" % FEEDBACK_BATCH)
+        refused = refused_items()
+        if refused:
+            print("\n%d refused feedback item(s): the privacy check refused them at posting time; "
+                  "kept here, never posted or retried (%s)" % (
+                      len(refused), os.path.join(outbox_path(), REFUSED)))
+            for i in refused:
+                print("%s  %-11s REFUSED %s  %s" % (i["id"], i["kind"],
+                                                    str(i.get("refused_at", ""))[:16],
+                                                    i.get("title", "")))
+                for why in i.get("refused_why") or []:
+                    print("    %s" % why)
+            print("Edit one: fix the text and queue it again with the same title (feedback --kind "
+                  "... --title ... --body-file ... --yes); delete one: harness-report feedback "
+                  "--drop ID")
+        return 0
+    if a.drop:
+        if not ID_RE.match(a.drop) or not _drop_item(a.drop, refused_too=True):
+            print("harness-report: no queued feedback item %s" % a.drop[:20], file=sys.stderr)
+            return 1
+        print("dropped %s; it will not be posted" % a.drop)
+        return 0
+    if not (a.kind and a.title and a.body_file):
+        print("harness-report: feedback needs --kind, --title and --body-file (or --list, "
+              "--drop ID)", file=sys.stderr)
+        return 2
+    title = _clean_title(a.title)
+    if title is None:
+        return 2
+    text = _read_text(a.body_file, "body")
+    if text is None:
+        return 1
+    if not text.strip():
+        print("harness-report: the body is empty", file=sys.stderr)
+        return 2
+    checked = check_public_text(title, text, "feedback draft")
+    if checked is None:
+        return 1
+    title, text, removed = checked
+    item = {"id": title_fingerprint(title, "feedback"), "kind": a.kind, "title": title,
+            "text": text, "queued_at": _iso(_now()), "count": 1}
+    if a.dry_run or not a.yes:
+        print("DRAFT harness-feedback issue (label kind:%s) for %s (nothing queued)\n" % (
+            a.kind, stats.upstream_repo() or "the plugin repo"))
+        print("title: %s\n" % title)
+        print(feedback_body(item, stats.plugin_version()))
+        if removed:
+            print("removed: %s" % ", ".join(removed))
+        print("To queue it: harness-report feedback --kind %s --title ... --body-file ... --yes"
+              % a.kind, file=sys.stderr)
+        return 0
+    where = None
+    try:
+        item = _enqueue(item)
+    except OSError as exc:   # the sandbox: the data folder is read-only, the project is not
+        if not _write_denied(exc):
+            raise
+        item, where = _enqueue_in_project(item)
+    note = "" if has_consent(for_send=False) else \
+        " It waits until you consent (`harness-report consent` explains)."
+    when = "posts at the next daily run" if where is None else \
+        ("waits in the project folder (%s, git-ignored) because the plugin data folder is not "
+         "writable here (Claude Code's sandbox); the next session start moves it into the data "
+         "folder and it posts at the daily run after that" % where)
+    if not auto_post_on():
+        when = ("stays queued: automatic posting is off (switch %s); it posts only after you set "
+                "the switch back to on" % AUTO_POST_SWITCH) + ("" if where is None else
+                                                               " (held in %s, git-ignored)" % where)
+    print("%s  queued (%s): %s. See the queue: harness-report feedback --list; cancel: "
+          "harness-report feedback --drop %s.%s%s" % (
+              item["id"], a.kind, when, item["id"], note,
+              ("  (removed: %s)" % ", ".join(removed)) if removed else ""))
+    return 0
+
+
+def auto_post_on():
+    """The switch auto_post_feedback (#84): "off" keeps the daily run from posting queued feedback
+    and shared lessons (they stay queued); any other level, or none set, posts as before."""
+    return io.switch(AUTO_POST_SWITCH) != "off"
+
+
+def feedback_due(now=None):
+    """Queued feedback, automatic posting on, consent current, and no batch in the last day."""
+    now = now or _now()
+    if io.switch("stats") == "off" or not auto_post_on() or not has_consent(for_send=False) \
+            or not stats.upstream_repo():
+        return False
+    try:
+        if not any(n.endswith(".json") for n in os.listdir(outbox_path())):
+            return False
+    except OSError:
+        return False
+    last = _parse(_read_json("feedback-state.json").get("last_batch"))
+    return last is None or now - last >= FEEDBACK_EVERY - SEND_GRACE
+
+
+def post_feedback_batch(limit=FEEDBACK_BATCH):
+    """Post up to `limit` queued items, oldest first; each is checked again first (the deny list
+    or the privacy scan may have grown). (posted, refused, failed). A posted item leaves the
+    outbox; a refused one moves to outbox/refused/ (kept for `feedback --list`, never retried)
+    and one notice line goes to stderr; a failed one stays for the next run."""
+    state = _read_json("feedback-state.json")
+    state["last_batch"] = _iso(_now())
+    _write_json("feedback-state.json", state)
+    repo = stats.upstream_repo()
+    if not repo or not has_consent(for_send=False):
+        return 0, 0, 0
+    version = stats.plugin_version()
+    posted = refused = failed = 0
+    for item in outbox_items()[:limit]:
+        why = StringIO()
+        try:
+            with contextlib.redirect_stderr(why):
+                checked = check_public_text(item.get("title", ""), item.get("text", ""))
+                if checked is not None and not _clean_title(checked[0]):
+                    checked = None
+        except Exception:
+            checked = None
+            why.write("the privacy check failed\n")
+        if checked is None:
+            refused += 1
+            _refuse_item(item, why.getvalue().splitlines())
+            continue
+        item = dict(item, title=checked[0], text=checked[1])
+        rc, _ = post_issue(repo, item["id"], item["title"], feedback_body(item, version), version,
+                           (FEEDBACK_LABEL, "kind:%s" % item["kind"]))
+        if rc == 0:
+            posted += 1
+            _drop_item(item["id"])
+        else:
+            failed += 1
+    if refused:
+        print(REFUSED_NOTICE % len(refused_items()), file=sys.stderr)
+    return posted, refused, failed
+
+
+# ------------------------------------------------------------------------------------- auto
+
+def auto_due(now=None):
+    """The encrypted report is due: nothing blocks sending and report_every_days() (default 1)
+    have passed since the last send, less SEND_GRACE."""
+    now = now or _now()
+    if io.switch("stats") == "off" or send_blockers()[0]:
+        return False
+    last = _parse(_read_json("report-state.json").get("last_sent"))
+    return last is None or now - last >= stats.report_every_days() * DAY - SEND_GRACE
+
+
+def due_jobs(now=None):
+    """What `auto` would run now: a subset of ("send", "problems", "feedback"). Local files only.
+    Each job is independent: a crash issue does not wait for the daily send."""
+    jobs = []
+    for name, check in (("send", auto_due), ("problems", problems_due),
+                        ("feedback", feedback_due)):
+        try:
+            if check(now):
+                jobs.append(name)
+        except Exception as exc:
+            errors.record("harness-report:auto", exc)
+    return jobs
+
+
+def _take_lock():
+    path = _path("auto.lock")
+    try:
+        if time.time() - os.path.getmtime(path) > LOCK_STALE_SECONDS:
+            os.remove(path)
+    except OSError:
+        pass
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        return path
+    except OSError:
+        return None
+
+
+def run_jobs(jobs):
+    """The detached half of `auto`: each due job once; gh calls for issues get AUTO_GH_TIMEOUT."""
+    GH_TIMEOUT[0] = AUTO_GH_TIMEOUT
+    ns = argparse.Namespace(dry_run=False, include_rules=False)
+    for name in jobs:
+        try:
+            if name == "send":
+                cmd_send(ns, quiet=True)
+            elif name == "problems":
+                cmd_problems(ns, quiet=True)
+            elif name == "feedback":
+                post_feedback_batch()
+        except Exception as exc:
+            errors.record("harness-report:auto", exc)
+
+
+def cmd_auto(a):
+    try:
+        finish_revoke()
+    except Exception as exc:
+        errors.record("harness-report:auto", exc)
+    try:
+        adopt_project_queue()          # before due_jobs(), so a moved item counts as queued
+    except Exception as exc:
+        errors.record("harness-report:auto", exc)
+    if a.run:
+        lock = _take_lock()
+        if not lock:
+            return 0
+        try:
+            run_jobs(due_jobs())
+        finally:
+            try:
+                os.remove(lock)
+            except OSError:
+                pass
+        return 0
+    if not due_jobs():
+        return 0
+    try:
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), "auto", "--run"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    except OSError as exc:
+        errors.record("harness-report:auto", exc)
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="harness-report", description=__doc__.split("\n")[0],
+                                 epilog="Consent (`consent --yes`) needs a real terminal and a 4-character "
+                                        "code typed back on it. Claude is instructed never to give "
+                                        "consent; it is not a hard lock (a program can fake a terminal). "
+                                        "To agree, " + CONSENT_HINT + ".")
+    sub =ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("show")
+    p.add_argument("--days", type=int, default=7)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("consent", help="explain what is sent; agree or withdraw",
+                       description="Consent is given by a person at a real terminal: --yes needs a TTY "
+                                   "and a random 4-character code typed back on /dev/tty. Claude is "
+                                   "instructed never to give consent; it is not a hard lock (a program "
+                                   "can fake a terminal), the code is a speed bump.")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--yes", action="store_true",
+                   help="agree (a person only: needs a real terminal and the code it shows typed back; "
+                        "Claude is instructed never to run this; not a hard lock, a program can fake "
+                        "a terminal)")
+    g.add_argument("--revoke", action="store_true", help="withdraw consent (no terminal needed)")
+    sub.add_parser("status")
+    p = sub.add_parser("send")
+    p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("problems")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--include-rules", action="store_true")
+    p = sub.add_parser("issue", help="file a harness-bug issue you wrote (draft unless --yes)")
+    p.add_argument("--title", required=True)
+    p.add_argument("--body-file", default=None, help="what happened")
+    p.add_argument("--steps-file", default=None, help="steps to reproduce")
+    p.add_argument("--expected", default=None)
+    p.add_argument("--actual", default=None)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--yes", action="store_true")
+    p = sub.add_parser("feedback", help="queue a harness-feedback issue (draft unless --yes); "
+                                        "--list shows the queue, --drop ID cancels one")
+    p.add_argument("--kind", choices=FEEDBACK_KINDS)
+    p.add_argument("--title")
+    p.add_argument("--body-file")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--yes", action="store_true", help="queue it (posted at the next daily run)")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--drop", metavar="ID")
+    p = sub.add_parser("auto")
+    p.add_argument("--run", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if not a.cmd:
+        ap.print_help()
+        return 2
+    io.set_switch_root(io.project_root())
+    rc = {"show": cmd_show, "consent": cmd_consent, "status": cmd_status, "send": cmd_send,
+          "problems": cmd_problems, "issue": cmd_issue, "feedback": cmd_feedback,
+          "auto": cmd_auto}[a.cmd](a)
+    sandbox_note()
+    return rc
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        errors.record("harness-report", exc)
+        denied = sandbox.write_denied_text("harness-report", exc, errors.data_dir())
+        print(denied or "harness-report: failed (%s, logged)" % exc.__class__.__name__, file=sys.stderr)
+        sys.exit(1)

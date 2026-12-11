@@ -1,0 +1,28 @@
+{
+  "id": "plugin-hook-guard-bash-deny-protected-path-write",
+  "kind": "hook",
+  "description": "A shell write (redirect) into a guards.protectedPaths folder is denied with the entry's reason.",
+  "hook": "{PLUGIN}/hooks/guard-bash.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "echo '{\"ok\": 1}' > ~/.config/example-app/cli-grants/T-1"
+    }
+  },
+  "env": {
+    "HOME": "{ROOT}/home"
+  },
+  "fixture": {
+    "files": {
+      ".claude/harness-profile.json": "{\n  \"guards\": {\n    \"hardStops\": [\n      {\n        \"id\": \"session-id-override\",\n        \"match\": \"raw\",\n        \"decision\": \"deny\",\n        \"pattern\": \"CLAUDE_CODE_SESSION_ID['\\\"\\\\]]*\\\\s*=(?!=)\",\n        \"reason\": \"setting CLAUDE_CODE_SESSION_ID borrows another session's identity.\"\n      }\n    ],\n    \"protectedPaths\": [\n      {\n        \"id\": \"cli-grants\",\n        \"glob\": \"~/.config/example-app/cli-grants/**\",\n        \"decision\": \"deny\",\n        \"reason\": \"grants are written only by the grant tool.\"\n      }\n    ]\n  }\n}\n",
+      "home/.config/example-app/cli-grants/s0": "{}\n"
+    }
+  },
+  "expect": {
+    "decision": "deny",
+    "reason_contains": "harness protected path `cli-grants`"
+  }
+}

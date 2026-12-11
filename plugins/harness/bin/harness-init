@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""harness-init: write a starter harness profile for the current repo from what it detects.
+
+    harness-init [--root DIR] [--write] [--force] [--templates DIR | --no-templates]
+
+Detects: the package manager and the test / lint / typecheck scripts in package.json, a
+pyproject.toml (pytest, ruff, mypy), a pytest.ini / conftest.py / tox.ini or setup.cfg pytest
+section, Makefile targets, the docs folder, the main branch (from refs/remotes/origin/HEAD, else a
+local main/master; never the network), the project name and the env file.
+
+The profile is checked in, so it holds nothing that is true for one developer only:
+  project  the origin remote's repo name, else the main checkout's folder name (also when run in a
+           linked worktree), never the worktree's folder
+  setup.autoMode.environment  "Trusted repo (<origin url>) and its worktrees.", no path
+           (harness-setup puts "In <repo folder>: " in front for each developer)
+  envFiles  {"local": `.env.local` or `.env`}: the one that exists (this checkout, else the main
+           checkout; .env.local first), else the one an example file names (.env.local.example;
+           .env.example, .env.sample, .env.template, .env.dist), else the one README / AGENTS.md /
+           CLAUDE.md / CONTRIBUTING.md mention (.env.local when both are), else .env.local. Only
+           names are checked; no env file is opened.
+
+verify.tiers (a fresh repo must be able to reach done, and tickets default to the harness tier):
+  harness  the plugin's own file checks, which work in any repo: `harness-check json .claude`,
+           `harness-check frontmatter .claude <docs>`, `secret-scan --worktree` and, when the
+           docs folder (paths.docsRoot) exists before init, `docs-lint brain` with `--check
+           required-files` and `--check ids`, each only when it passes on the repo as it will be
+           after --write (files the templates write count as there). A check left out is printed
+           with its first problem, so `verify --harness` passes on the first run.
+  app      the detected test / lint / typecheck commands (package.json scripts, pyproject /
+           pytest, Makefile targets)
+  db       empty: fill it by hand when the project has a database tier
+The chosen checks are printed. A tier left empty is INCOMPLETE in `verify`, never PASSED.
+
+    harness-init [--root DIR] [--templates DIR] [--write] [--force]
+
+Plans:
+  .claude/harness-profile.json   the starter profile (never replaced without --force)
+  .worktreeinclude               gets the env file's line (appended; the file is kept)
+  .claude/harness-facts.md       a stub for project facts (only when missing and no template has it)
+  templates/**                   every file under the plugin's templates/ folder (--templates DIR or
+                                 env HARNESS_TEMPLATES override it), copied into the project. A
+                                 template path is mapped through the profile's paths: the longest
+                                 plugin default (profile.DEFAULTS paths, e.g. `docs/brain`) that is
+                                 the whole path or a folder prefix of it is replaced by the
+                                 project's value (the existing profile, else the planned one);
+                                 `docs/PROJECT_STATE.md` maps to paths.systemTruth when that is set;
+                                 a leading `{key}` folder maps to paths.<key>; any other path is
+                                 copied as it is. A target outside the project is skipped. An
+                                 existing file is never overwritten ("keep"). In a repo with
+                                 AGENTS.md and no CLAUDE.md, CLAUDE.md is the one line
+                                 `@AGENTS.md` (an import) instead of the template. --no-templates
+                                 copies none (a repo that keeps its own docs layout).
+  standard folders               the profile's paths.docsRoot, work, lessons, brain, playbooks,
+                                 architecture and evidence folders, when missing (see
+                                 `harness-check layout`)
+  .gitignore                     gets `.harness/` and `.claude/switches.local.json` (only the lines
+                                 that are missing; created when absent)
+
+Dry run by default: prints the plan and, last, the planned profile. --write writes. Exit 0 ok,
+2 usage. Never prints env values.
+"""
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))  # noqa: E401,E702
+
+import argparse  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+
+from harness_lib import hookio as io, profile, errors, layout, brain  # noqa: E402
+
+LOCKFILES = (("package-lock.json", "npm"), ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
+             ("bun.lockb", "bun"), ("bun.lock", "bun"))
+SCRIPT_KEYS = (("typecheck", ("typecheck", "type-check", "check-types", "tsc")),
+               ("lint", ("lint",)),
+               ("test", ("test", "test:unit")))
+MAKE_KEYS = (("typecheck", ("typecheck", "type-check")), ("lint", ("lint",)), ("test", ("test", "check")))
+SOURCE_DIRS = ("src", "app", "lib", "pkg", "packages", "server", "api", "tests", "test")
+ENV_NAMES = (".env.local", ".env")
+ENV_EXAMPLES = ((".env.local.example", ".env.local"), (".env.local.sample", ".env.local"),
+                (".env.local.template", ".env.local"), (".env.example", ".env"), (".env.sample", ".env"),
+                (".env.template", ".env"), (".env.dist", ".env"))
+ENV_DOCS = ("README.md", "README", "README.rst", "AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md")
+_NOT_A_PATH_TAIL = r"(?:(?<=\./)|(?<![\w./-]))"
+ENV_MENTION = {".env.local": re.compile(_NOT_A_PATH_TAIL + r"\.env\.local(?!\.?[\w-])"),
+               ".env": re.compile(_NOT_A_PATH_TAIL + r"\.env(?!\.?[\w-])")}
+AGENTS_IMPORT = "@AGENTS.md\n"
+BRAIN_CHECKS = ("required-files", "ids")
+CODE_GLOBS = ("**/*.py", "**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/*.go", "**/*.rb", "**/*.rs")
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def detect_node(root, notes):
+    text = read_text(os.path.join(root, "package.json"))
+    if text is None:
+        return []
+    try:
+        pkg = json.loads(text)
+    except ValueError:
+        notes.append("package.json is not valid JSON: skipped")
+        return []
+    locks = [(lock, name) for lock, name in LOCKFILES if os.path.isfile(os.path.join(root, lock))]
+    declared = io.s(pkg.get("packageManager")).split("@")[0]
+    if declared in ("npm", "pnpm", "yarn", "bun"):
+        pm = declared
+    else:
+        pm = locks[0][1] if locks else "npm"
+    if len({name for _, name in locks}) > 1 and declared not in ("npm", "pnpm", "yarn", "bun"):
+        notes.append("several lockfiles (%s): chose %s; check it" % (", ".join(l for l, _ in locks), pm))
+    scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+    steps = []
+    for name, keys in SCRIPT_KEYS:
+        key = next((k for k in keys if k in scripts), None)
+        if key:
+            steps.append({"name": name, "cmd": [pm, "run", key], "timeout": 600 if name == "test" else 300})
+    notes.append("package.json: %s, scripts %s" % (pm, ", ".join(s["cmd"][2] for s in steps) or "none found"))
+    return steps
+
+
+def detect_python(root, notes):
+    text = read_text(os.path.join(root, "pyproject.toml"))
+    if text is None:
+        return []
+    steps = []
+    if "[tool.mypy]" in text or re.search(r"[\"']mypy", text):
+        steps.append({"name": "typecheck", "cmd": ["python3", "-m", "mypy", "."], "timeout": 300})
+    if "[tool.ruff" in text or re.search(r"[\"']ruff", text):
+        steps.append({"name": "lint", "cmd": ["ruff", "check", "."], "timeout": 120})
+    if "[tool.pytest" in text or re.search(r"[\"']pytest", text):
+        steps.append({"name": "test", "cmd": ["python3", "-m", "pytest", "-q"], "timeout": 600})
+    else:
+        steps.append({"name": "test", "cmd": ["python3", "-m", "unittest", "discover"], "timeout": 600})
+    notes.append("pyproject.toml: %s" % ", ".join(s["name"] for s in steps))
+    return steps
+
+
+def detect_make(root, notes):
+    text = read_text(os.path.join(root, "Makefile"))
+    if text is None:
+        return []
+    targets = set(re.findall(r"^([A-Za-z0-9_.-]+)\s*:(?!=)", text, re.M))
+    steps = []
+    for name, keys in MAKE_KEYS:
+        key = next((k for k in keys if k in targets), None)
+        if key:
+            steps.append({"name": name, "cmd": ["make", key], "timeout": 600})
+    notes.append("Makefile: targets %s" % (", ".join(s["cmd"][1] for s in steps) or "none matched"))
+    return steps
+
+
+def detect_pytest(root, notes):
+    """pytest without a pyproject.toml: pytest.ini, conftest.py, a [pytest] tox.ini section or a
+    [tool:pytest] setup.cfg section."""
+    if os.path.isfile(os.path.join(root, "pyproject.toml")):
+        return []
+    found = None
+    if os.path.isfile(os.path.join(root, "pytest.ini")):
+        found = "pytest.ini"
+    elif os.path.isfile(os.path.join(root, "conftest.py")):
+        found = "conftest.py"
+    elif "[pytest]" in (read_text(os.path.join(root, "tox.ini")) or ""):
+        found = "tox.ini"
+    elif "[tool:pytest]" in (read_text(os.path.join(root, "setup.cfg")) or ""):
+        found = "setup.cfg"
+    if not found:
+        return []
+    notes.append("%s: test (pytest)" % found)
+    return [{"name": "test", "cmd": ["python3", "-m", "pytest", "-q"], "timeout": 600}]
+
+
+def harness_checks(root, docs, brain_checks=BRAIN_CHECKS):
+    """The harness tier for a fresh repo: the plugin's own checks (on PATH under verify)."""
+    md = [".claude"] + ([docs] if docs else [])
+    checks = [
+        {"name": "json", "cmd": ["harness-check", "json", ".claude"], "timeout": 60},
+        {"name": "frontmatter", "cmd": ["harness-check", "frontmatter"] + md, "timeout": 60},
+        {"name": "secret-scan", "cmd": ["secret-scan", "--worktree"], "timeout": 120},
+    ]
+    if docs and brain_checks:
+        cmd = ["docs-lint", "brain"]
+        for c in brain_checks:
+            cmd += ["--check", c]
+        checks.append({"name": "docs-lint", "cmd": cmd, "timeout": 120})
+    return checks
+
+
+def passing_brain_checks(root, prof, planned, notes):
+    """The BRAIN_CHECKS that pass on the repo as it will be after the write: docs-lint brain run in
+    process with the planned profile, an ERROR on a file the plan writes ignored (it will exist)."""
+    try:
+        lint = brain.Lint(root, brain.settings(root, explicit=prof))
+        findings = lint.run(set(BRAIN_CHECKS))
+    except Exception as exc:  # a crash here must not stop init: leave the checks out and say so
+        notes.append("docs-lint brain: could not judge the docs (%s): left out of verify.tiers.harness"
+                     % exc.__class__.__name__)
+        return ()
+    keep = []
+    for check in BRAIN_CHECKS:
+        bad = [f for f in findings if f["check"] == check and f["severity"] == "ERROR"
+               and os.path.join(root, f["file"]) not in planned]
+        if not bad:
+            keep.append(check)
+            continue
+        first = "%s: %s" % (bad[0]["file"], bad[0]["message"])
+        if check == "required-files":
+            notes.append("docs-lint brain required-files: left out of verify.tiers.harness (%s); add `--check "
+                         "required-files` once the docs layout (systemTruth, index, routing and the hand-off "
+                         "line) exists" % first)
+        else:
+            notes.append("docs-lint brain ids: %d ERROR(s) on existing docs, left out of verify.tiers.harness (first: "
+                         "%s); set brain.decisionNamePattern and legacyMaxDecision for older names, or "
+                         "brain.baselineFile and run `docs-lint brain --update-baseline`, then add `--check ids`"
+                         % (len(bad), first))
+    return tuple(keep)
+
+
+def main_branch(root, notes):
+    rc, out, _ = io.run(["git", "-C", root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], timeout=3)
+    if rc == 0 and out.strip().startswith("origin/"):
+        name = out.strip()[len("origin/"):]
+        notes.append("main branch: %s (origin/HEAD)" % name)
+        return name
+    for name in ("main", "master"):
+        rc, _, _ = io.run(["git", "-C", root, "rev-parse", "--verify", "--quiet", "refs/heads/" + name], timeout=3)
+        if rc == 0:
+            notes.append("main branch: %s (local branch; origin/HEAD is not set)" % name)
+            return name
+    notes.append("main branch: not detected (defaults main, master)")
+    return None
+
+
+def remote_url(root):
+    rc, out, _ = io.run(["git", "-C", root, "remote", "get-url", "origin"], timeout=3)
+    if rc != 0:
+        return ""
+    url = out.strip()
+    url = re.sub(r"^(\w+://)[^/@]+@", r"\1", url)  # drop any user:token@
+    return url
+
+
+def repo_folder(root):
+    """The main checkout's folder when `root` is a linked git worktree (its git common dir is
+    <main>/.git), else `root` itself (the same rule as harness-setup's repo_folder)."""
+    rc, out, _ = io.run(["git", "-C", root, "rev-parse", "--path-format=absolute", "--show-toplevel",
+                         "--git-common-dir"], timeout=3)
+    lines = out.strip().splitlines() if rc == 0 else []
+    if len(lines) != 2 or os.path.realpath(lines[0]) != os.path.realpath(root):
+        return root
+    common = os.path.normpath(lines[1])
+    if os.path.basename(common) == ".git" and os.path.realpath(os.path.dirname(common)) != os.path.realpath(root):
+        return os.path.dirname(common)
+    return root
+
+
+def project_name(root, url, notes):
+    """The origin remote's repo name, else the main checkout's folder name (see the module doc)."""
+    tail = re.split(r"[/:]", url.rstrip("/"))[-1] if url else ""
+    tail = tail[:-4] if tail.endswith(".git") else tail
+    if re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$", tail):
+        notes.append("project: %s (the origin remote's repo name)" % tail)
+        return tail
+    folder = repo_folder(root)
+    name = os.path.basename(folder.rstrip(os.sep))
+    notes.append("project: %s (%s)" % (name, "the main checkout's folder; this is a linked worktree"
+                                       if folder != root else "the folder name"))
+    return name
+
+
+def env_file(root, notes):
+    """`.env.local` or `.env` (see the module doc). Only file names are looked at."""
+    for rel in ENV_NAMES:
+        found = io.main_checkout_file(rel, root)
+        if found:
+            where = "this checkout" if os.path.dirname(found) == root else "the main checkout"
+            notes.append("env file: %s (found in %s; key names only are ever shown)" % (rel, where))
+            return rel
+    for example, rel in ENV_EXAMPLES:
+        if os.path.isfile(os.path.join(root, example)):
+            notes.append("env file: %s (named by %s; not found yet)" % (rel, example))
+            return rel
+    for doc in ENV_DOCS:
+        text = read_text(os.path.join(root, doc)) or ""
+        said = [rel for rel in ENV_NAMES if ENV_MENTION[rel].search(text)]
+        if said:
+            notes.append("env file: %s (%s mentions it; not found yet)" % (said[0], doc))
+            return said[0]
+    notes.append("env file: .env.local (the default; no env file, example or mention found)")
+    return ".env.local"
+
+
+def build_profile(root):
+    notes = []
+    url = remote_url(root)
+    name = project_name(root, url, notes)
+    steps = []
+    for detect in (detect_node, detect_python, detect_pytest, detect_make):
+        for step in detect(root, notes):
+            if all(s["name"] != step["name"] for s in steps):
+                steps.append(step)
+    prof = {
+        "minVersion": profile.plugin_version(),
+        "project": name,
+        "ticketPrefix": "T",
+    }
+    branch = main_branch(root, notes)
+    if branch:
+        prof["mainBranches"] = [branch]
+    docs = "docs" if os.path.isdir(os.path.join(root, "docs")) else None
+    base = docs or "docs"
+    notes.append("docs folder: %s" % (docs + "/" if docs else "none yet (paths still point under docs/)"))
+    prof["paths"] = {
+        "work": base + "/work",
+        "lessons": base + "/brain/lessons",
+        "facts": ".claude/harness-facts.md",
+        "evals": base + "/evals/cases",
+    }
+    prof["envFiles"] = {"local": env_file(root, notes)}
+    prof["modes"] = {"strict": [], "standard": []}
+    globs = sorted(d + "/**" for d in SOURCE_DIRS if os.path.isdir(os.path.join(root, d)))
+    prof["verify"] = {
+        "budgetSeconds": 530,
+        "tierRules": [{"globs": globs + list(CODE_GLOBS), "tiers": ["app"]}] if steps else [],
+        "tiers": {"harness": harness_checks(root, docs), "app": steps, "db": []},
+    }
+    prof["guards"] = {"hardStops": [], "prodHosts": [], "installAllow": []}
+    # Checked in, so no path: harness-setup puts "In <repo folder>: " in front for each developer
+    trusted = "Trusted repo%s and its worktrees." % (" (%s)" % url if url else "")
+    prof["setup"] = {"autoMode": {"allow": [], "soft_deny": [], "environment": [trusted]}}
+    return prof, notes, docs
+
+
+def tier_notes(prof, notes):
+    tiers = prof["verify"]["tiers"]
+    for tier in ("harness", "app"):
+        notes.append("verify.tiers.%s: %s" % (tier, "; ".join(
+            "%s = `%s`" % (c["name"], " ".join(c["cmd"])) for c in tiers[tier]) or "none"))
+    if not tiers["app"]:
+        notes.append("no test/lint/typecheck commands found: fill verify.tiers.app by hand "
+                     "(until then `verify --app` is INCOMPLETE, never PASSED)")
+
+
+FACTS_STUB = """# Project facts for the harness
+
+<!-- Short, true, checkable facts an agent needs and cannot read from the code.
+     Keep secrets out: name a key in %s, never its value. -->
+
+- Production: (where it runs; which commands or hosts touch it)
+- Test account: (the test workspace agents may write in)
+- Deploys: (who deploys, how; merge is not deploy)
+- Never: (project hard rules)
+"""
+
+
+GITIGNORE_LINES = ((".harness/", layout.HARNESS_IGNORE_LINES),
+                   (".claude/switches.local.json", {".claude/switches.local.json",
+                                                    "/.claude/switches.local.json"}))
+SKIP_TEMPLATE_NAMES = {".DS_Store", "__pycache__"}
+
+
+def templates_dir(arg):
+    return arg or os.environ.get("HARNESS_TEMPLATES") or os.path.join(io.PLUGIN_ROOT, "templates")
+
+
+def template_files(top):
+    out = []
+    for dp, dns, fns in os.walk(top):
+        dns[:] = sorted(d for d in dns if d not in SKIP_TEMPLATE_NAMES)
+        for f in sorted(fns):
+            if f in SKIP_TEMPLATE_NAMES or f.endswith(".pyc"):
+                continue
+            full = os.path.join(dp, f)
+            if os.path.isfile(full) and not os.path.islink(full):
+                out.append(os.path.relpath(full, top).replace(os.sep, "/"))
+    return out
+
+
+def _clean_rel(value):
+    return str(value or "").strip().strip("/")
+
+
+def map_template(rel, paths):
+    """The project path for template path `rel` (POSIX), mapped through `paths` (see module doc)."""
+    m = re.match(r"^\{([A-Za-z0-9_]+)\}(/.*)?$", rel)
+    if m:
+        target = _clean_rel(paths.get(m.group(1)))
+        return (target + (m.group(2) or "")) if target else None
+    defaults = dict((k, _clean_rel(v)) for k, v in profile.DEFAULTS["paths"].items())
+    defaults["systemTruth"] = _clean_rel(profile.DEFAULTS["paths"].get("docsRoot")) + "/PROJECT_STATE.md"
+    best = None
+    for key, default in defaults.items():
+        target = _clean_rel(paths.get(key))
+        if not default or not target:
+            continue
+        if rel == default or rel.startswith(default + "/"):
+            if best is None or len(default) > len(best[0]):
+                best = (default, target)
+    if best is None:
+        return rel
+    return best[1] + rel[len(best[0]):]
+
+
+def _inside(root, rel):
+    full = os.path.normpath(os.path.join(root, rel))
+    return full if (full + os.sep).startswith(os.path.normpath(root) + os.sep) and full != os.path.normpath(root) else None
+
+
+def template_actions(root, paths, tdir, notes):
+    if tdir is None:
+        notes.append("templates: none copied (--no-templates)")
+        return []
+    if not os.path.isdir(tdir):
+        notes.append("templates: none (%s not found)" % os.path.basename(tdir.rstrip(os.sep)))
+        return []
+    actions, seen = [], set()
+    files = template_files(tdir)
+    for rel in files:
+        mapped = map_template(rel, paths)
+        full = _inside(root, mapped) if mapped else None
+        if not full:
+            notes.append("template %s: its mapped path is outside the project; skipped" % rel)
+            continue
+        if full in seen:
+            continue
+        seen.add(full)
+        what = "template %s" % rel if mapped != rel and "{" not in rel else "template"
+        if os.path.lexists(full):
+            actions.append(("keep", full, None, "%s; exists, kept" % what))
+            continue
+        if mapped == "CLAUDE.md" and os.path.isfile(os.path.join(root, "AGENTS.md")):
+            actions.append(("write", full, AGENTS_IMPORT, "create (one line, `@AGENTS.md`: the repo keeps "
+                                                          "its agent rules in AGENTS.md)"))
+            notes.append("AGENTS.md found and no CLAUDE.md: CLAUDE.md imports it instead of the template")
+            continue
+        with open(os.path.join(tdir, rel), "rb") as fh:
+            actions.append(("write", full, fh.read(), "create (%s)" % what))
+    notes.append("templates: %d file(s)" % len(files))
+    return actions
+
+
+def folder_actions(root, paths, planned):
+    out, seen = [], set()
+    for key in layout.STANDARD_FOLDERS:
+        rel = _clean_rel(paths.get(key))
+        full = _inside(root, rel) if rel else None
+        if not full or full in seen:
+            continue
+        seen.add(full)
+        if not os.path.isdir(full) and not any(p.startswith(full + os.sep) for p in planned):
+            out.append(("mkdir", full, None, "create folder (paths.%s)" % key))
+    return out
+
+
+def gitignore_action(root):
+    path = os.path.join(root, ".gitignore")
+    current = read_text(path)
+    have = set(ln.strip() for ln in (current or "").splitlines())
+    missing = [line for line, forms in GITIGNORE_LINES if not (have & forms)]
+    if not missing:
+        return ("keep", path, None, "already ignores .harness/ and .claude/switches.local.json")
+    if current is None:
+        return ("write", path, "\n".join(missing) + "\n", "create")
+    sep = "" if current.endswith("\n") or not current else "\n"
+    return ("write", path, current + sep + "\n".join(missing) + "\n", "append " + ", ".join(missing))
+
+
+def plan(root, force, tdir=None, no_templates=False):
+    prof, notes, docs = build_profile(root)
+    actions = []
+    prof_path = profile.path(root)
+    keep_profile = os.path.exists(prof_path) and not force
+    if keep_profile:
+        profile._CACHE.pop(root, None)
+        kept = profile.resolved(root)
+        paths = kept.get("paths") or {}
+        env_name = str((kept.get("envFiles") or {}).get("local") or prof["envFiles"]["local"])
+    else:
+        paths = profile.resolve_paths(prof.get("paths") or {})
+        env_name = prof["envFiles"]["local"]
+    tmpl = template_actions(root, paths, None if no_templates else templates_dir(tdir), notes)
+    if docs:
+        planned = {a[1] for a in tmpl if a[0] == "write"}
+        prof["verify"]["tiers"]["harness"] = harness_checks(
+            root, docs, passing_brain_checks(root, prof, planned, notes))
+    tier_notes(prof, notes)
+    if keep_profile:
+        actions.append(("keep", prof_path, None, "exists; kept (use --force to replace)"))
+    else:
+        actions.append(("write", prof_path, json.dumps(prof, indent=2) + "\n",
+                        "replace" if os.path.exists(prof_path) else "create"))
+    wti = os.path.join(root, ".worktreeinclude")
+    current = read_text(wti)
+    lines = [ln.strip() for ln in (current or "").splitlines()]
+    if env_name in lines:
+        actions.append(("keep", wti, None, "already lists %s" % env_name))
+    elif current is None:
+        actions.append(("write", wti, env_name + "\n", "create"))
+    else:
+        sep = "" if current.endswith("\n") or not current else "\n"
+        actions.append(("write", wti, current + sep + env_name + "\n", "append " + env_name))
+    facts = os.path.join(root, ".claude", "harness-facts.md")
+    if os.path.exists(facts):
+        actions.append(("keep", facts, None, "exists; kept"))
+    elif not any(a[1] == facts for a in tmpl):
+        actions.append(("write", facts, FACTS_STUB % env_name, "create"))
+    actions += [a for a in tmpl if a[1] not in (prof_path, wti, os.path.join(root, ".gitignore"))]
+    actions += folder_actions(root, paths, [a[1] for a in actions if a[0] == "write"])
+    actions.append(gitignore_action(root))
+    return prof, notes, actions
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="harness-init", description="Write a starter harness profile.")
+    ap.add_argument("--root", default=None)
+    ap.add_argument("--write", action="store_true", help="write the files (default: dry run)")
+    ap.add_argument("--force", action="store_true", help="replace an existing harness-profile.json")
+    ap.add_argument("--templates", default=None, help="templates folder (default: the plugin's templates/)")
+    ap.add_argument("--no-templates", action="store_true", help="copy no templates (keep the repo's own docs)")
+    a = ap.parse_args(argv)
+    if a.templates and a.no_templates:
+        ap.error("--templates and --no-templates exclude each other")
+    root = os.path.realpath(a.root) if a.root else io.project_root()
+    prof, notes, actions = plan(root, a.force, a.templates, a.no_templates)
+    print("Detected in %s:" % root)
+    for n in notes:
+        print("  - " + n)
+    print("")
+    print("Files%s:" % ("" if a.write else " (dry run: add --write to write them)"))
+    for kind, path, _, what in actions:
+        print("  %-5s %s  (%s)" % (kind, os.path.relpath(path, root), what))
+    if not a.write:
+        print("")
+        print("Planned .claude/harness-profile.json:")
+        print(json.dumps(prof, indent=2))
+        return 0
+    for kind, path, content, what in actions:
+        if kind == "mkdir":
+            os.makedirs(path, exist_ok=True)
+            continue
+        if kind != "write":
+            continue
+        if what.startswith("create") and os.path.lexists(path):
+            continue  # appeared since the plan: never overwrite
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        data = content if isinstance(content, bytes) else content.encode("utf-8")
+        tmp = path + ".tmp-harness-init"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    print("")
+    print("Written. Next: review the profile, add hardStops and modes globs for your risky paths, "
+          "then run harness-setup once per developer.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        errors.record("harness-init", exc)
+        print("harness-init crashed (%s); logged for /harness:report" % exc.__class__.__name__,
+              file=sys.stderr)
+        sys.exit(1)

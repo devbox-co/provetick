@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""harness-check: generic file checks for a verify tier (JSON, Python, Markdown frontmatter) and
+the project's layout and size budgets.
+
+    harness-check json        [TARGET... | --changed [--base REF]]   every *.json parses
+    harness-check pycompile   [TARGET... | --changed [--base REF]]   every *.py compiles
+    harness-check frontmatter [TARGET... | --changed [--base REF]]   every *.md that starts with
+                                                                     `---` has a closing `---`
+                                                                     and `key: value` lines
+    harness-check sizes  [ROOT] [--no-session]   size budgets (lib/harness_lib/layout.py)
+    harness-check layout [ROOT] [--strict]       standard folders and .harness/ gitignored
+    harness-check context [PLUGIN]               description words loaded on every turn
+
+sizes and layout: ROOT defaults to the git toplevel of the current directory (else the current
+directory); the profile is ROOT/.claude/harness-profile.json (defaults when absent).
+sizes fails (exit 1) on: CLAUDE.md over budgets.claudeMdLines (200) lines or claudeMdBytes
+(4096) bytes; a .claude/rules/*.md with no `paths:` frontmatter over ruleLines (200); any
+SKILL.md over skillLines (500); a skill or agent description over skillDescriptionChars (1536);
+session-start output over sessionStartChars (10000), measured by running the plugin's
+hooks/session-start.py with a temp CLAUDE_PLUGIN_DATA (--no-session skips it). It warns (exit 0)
+on lessons over lessonLines (60), playbooks over playbookLines (300) and any doc under
+paths.docsRoot over docChars (40000): read those by section.
+layout lists the missing folders the profile names (paths.docsRoot, work, lessons, brain,
+playbooks, architecture, evidence) and a `.harness/` that git does not ignore. It exits 0 (a
+report) unless --strict, which exits 1 when there is a problem. `harness-init --write` creates
+what is missing.
+context sums the `description:` words of every skill without `disable-model-invocation: true`
+and of every agent under PLUGIN (default: this plugin): Claude Code keeps those in context on
+every turn. One line per item, then the total; exit 1 above CONTEXT_BUDGET (350) words.
+
+TARGET is a file, a directory (searched recursively; .git, node_modules and .claude/worktrees
+skipped) or a glob (`*`, `?`, `**`; expanded here, so it works from a profile `cmd` list with no
+shell). Relative targets are read from the current directory. No TARGET means `.`.
+--changed checks the files changed against HEAD (or --base REF) plus untracked, not ignored
+files, in the git repository of the current directory. A deleted file is skipped.
+
+Frontmatter rules: the first line is `---`; a later line is exactly `---`; each line between is
+blank, a `# comment`, `key: value` (key of letters, digits, `_` or `-`, each key once), or a
+continuation (indented, or a `- item`). Files that do not start with `---` are not checked.
+pycompile writes no .pyc into the tree.
+
+Output: one `path: problem` line per failure, then `harness-check <kind>: N file(s) OK` or
+`harness-check <kind>: N of M file(s) failed`. Never prints file content beyond a short parser
+message. Exit: 0 every file passed (also when there is nothing to check), 1 a file failed,
+2 usage or git error. Python 3.9 stdlib only.
+"""
+
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))  # noqa: E401,E702
+
+import argparse
+import glob
+import json
+import py_compile
+import re
+import subprocess
+import tempfile
+
+from harness_lib import layout, profile  # noqa: E402
+
+EXT = {"json": (".json",), "pycompile": (".py",), "frontmatter": (".md",)}
+SKIP_DIRS = {".git", "node_modules", "__pycache__"}
+KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:(\s|$)")
+
+
+def _walk(top, exts):
+    out = []
+    for dp, dns, fns in os.walk(top):
+        dns[:] = sorted(d for d in dns if d not in SKIP_DIRS
+                        and not (d == "worktrees" and os.path.basename(dp) == ".claude"))
+        out += [os.path.join(dp, f) for f in sorted(fns) if f.endswith(exts)]
+    return out
+
+
+def expand(targets, exts):
+    files = []
+    for t in targets or ["."]:
+        if any(ch in t for ch in "*?["):
+            for m in sorted(glob.glob(t, recursive=True)):
+                if os.path.isdir(m):
+                    files += _walk(m, exts)
+                elif m.endswith(exts):
+                    files.append(m)
+        elif os.path.isdir(t):
+            files += _walk(t, exts)
+        elif os.path.isfile(t):
+            files.append(t)
+        else:
+            raise FileNotFoundError(t)
+    seen, out = set(), []
+    for f in files:
+        key = os.path.normpath(f)
+        if key not in seen:
+            seen.add(key)
+            out.append(f)
+    return out
+
+
+def _git(*args):
+    p = subprocess.run(["git"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        raise RuntimeError("git %s failed: %s" % (args[0], p.stderr.decode("utf-8", "replace").strip()[:200]))
+    return p.stdout.decode("utf-8", "surrogateescape")
+
+
+def changed(base, exts):
+    top = _git("rev-parse", "--show-toplevel").strip()
+    names = set(_git("-C", top, "diff", "--name-only", "-z", base or "HEAD", "--").split("\0"))
+    names |= set(_git("-C", top, "ls-files", "-z", "-o", "--exclude-standard").split("\0"))
+    out = []
+    for n in sorted(x for x in names if x):
+        full = os.path.join(top, n)
+        if n.endswith(exts) and os.path.isfile(full):
+            out.append(os.path.relpath(full))
+    return out
+
+
+def check_json(path, _tmp):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            json.load(fh)
+    except ValueError as e:
+        return "invalid JSON: %s" % str(e)[:120]
+    return None
+
+
+def check_pycompile(path, tmp):
+    target = os.path.join(tmp, "check.pyc")
+    try:
+        py_compile.compile(path, cfile=target, doraise=True)
+    except py_compile.PyCompileError as e:
+        msg = (str(e.exc_value) if getattr(e, "exc_value", None) else e.msg or "").strip()
+        return "does not compile: %s" % msg.splitlines()[-1][:160] if msg else "does not compile"
+    return None
+
+
+def check_frontmatter(path, _tmp):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().split("\n")
+    if not lines or lines[0].rstrip("\r") != "---":
+        return None
+    keys = set()
+    for i, raw in enumerate(lines[1:], 2):
+        line = raw.rstrip("\r")
+        if line == "---":
+            return None
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line[0] in " \t" or line.startswith("- "):
+            if not keys:
+                return "line %d: continuation before any key" % i
+            continue
+        m = KEY_RE.match(line)
+        if not m:
+            return "line %d: not a `key: value` line" % i
+        if m.group(1) in keys:
+            return "line %d: duplicate key %s" % (i, m.group(1))
+        keys.add(m.group(1))
+    return "frontmatter starts with --- but has no closing ---"
+
+
+CHECKS = {"json": check_json, "pycompile": check_pycompile, "frontmatter": check_frontmatter}
+PROJECT_KINDS = ("sizes", "layout", "context")
+CONTEXT_BUDGET = 350          # words of skill + agent descriptions loaded per turn (0.4.0 plan)
+
+
+def project_root(target):
+    if target:
+        if not os.path.isdir(target):
+            raise FileNotFoundError(target)
+        return os.path.realpath(target)
+    p = subprocess.run(["git", "rev-parse", "--show-toplevel"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    top = p.stdout.decode("utf-8", "surrogateescape").strip()
+    return os.path.realpath(top if p.returncode == 0 and top else os.getcwd())
+
+
+def load_profile(root):
+    profile._CACHE.pop(root, None)
+    prof = profile.resolved(root)
+    problem = profile.errors(root)
+    profile._ERRORS.pop(root, None)
+    if problem:
+        print("note: .claude/harness-profile.json: %s (defaults in use)" % problem)
+    from harness_lib import profilekeys
+    profilekeys._CACHE.pop(root, None)
+    unknown = profilekeys.text(root)
+    if unknown:
+        print("note: .claude/harness-profile.json: %s" % unknown)
+    return prof
+
+
+def run_sizes(root, measure):
+    prof = load_profile(root)
+    found = layout.size_findings(root, prof, measure=measure)
+    fails = [f for f in found if f[0] == "fail"]
+    for level, rel, msg in found:
+        print("%s %s: %s" % ("FAIL" if level == "fail" else "WARN", rel, msg))
+    print("harness-check sizes: %d over budget, %d warning(s)%s"
+          % (len(fails), len(found) - len(fails), "" if measure else " (session-start not measured)"))
+    return 1 if fails else 0
+
+
+def run_layout(root, strict):
+    problems = layout.layout_problems(root, load_profile(root), cheap=False)
+    for p in problems:
+        print("layout: %s" % p)
+    if problems:
+        print("harness-check layout: %d problem(s); `harness-init --write` creates the missing folders "
+              "and the .gitignore lines" % len(problems))
+        return 1 if strict else 0
+    print("harness-check layout: OK")
+    return 0
+
+
+def run_context(root):
+    """The per-turn description words of a plugin's model-invoked skills and its agents."""
+    items = []
+    for path in sorted(glob.glob(os.path.join(root, "skills", "*", "SKILL.md"))):
+        fm = layout.frontmatter(layout._read(path)[1] or "")
+        if str(fm.get("disable-model-invocation", "")).strip().lower() == "true":
+            continue
+        items.append(("skill", os.path.basename(os.path.dirname(path)), fm.get("description", "")))
+    for path in sorted(glob.glob(os.path.join(root, "agents", "*.md"))):
+        fm = layout.frontmatter(layout._read(path)[1] or "")
+        items.append(("agent", os.path.basename(path)[:-3], fm.get("description", "")))
+    total = 0
+    for kind, name, desc in items:
+        n = len(desc.split())
+        total += n
+        print("%s %s: %d" % (kind, name, n))
+    over = total > CONTEXT_BUDGET
+    print("harness-check context: %d words per turn (budget %d)%s"
+          % (total, CONTEXT_BUDGET, ": over budget" if over else ""))
+    return 1 if over else 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="harness-check", description="Generic file checks (see the module doc).")
+    p.add_argument("kind", choices=sorted(CHECKS) + list(PROJECT_KINDS))
+    p.add_argument("targets", nargs="*", help="files, directories or globs (default .); sizes/layout: ROOT")
+    p.add_argument("--changed", action="store_true", help="only files changed against HEAD (or --base) plus untracked")
+    p.add_argument("--base", default="", help="with --changed: compare against this ref instead of HEAD")
+    p.add_argument("--strict", action="store_true", help="layout: exit 1 when there is a problem")
+    p.add_argument("--no-session", action="store_true", help="sizes: do not measure session-start output")
+    a = p.parse_args(argv)
+    if a.kind in PROJECT_KINDS:
+        if a.changed or a.base or len(a.targets) > 1:
+            print("usage error: %s takes at most one ROOT and no --changed/--base" % a.kind, file=sys.stderr)
+            return 2
+        try:
+            root = project_root(a.targets[0] if a.targets else None)
+        except FileNotFoundError as e:
+            print("usage error: no such directory: %s" % e, file=sys.stderr)
+            return 2
+        if a.kind == "context":
+            return run_context(os.path.realpath(a.targets[0]) if a.targets
+                               else os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+        return run_sizes(root, not a.no_session) if a.kind == "sizes" else run_layout(root, a.strict)
+    if a.strict or a.no_session:
+        print("usage error: --strict and --no-session go with layout and sizes", file=sys.stderr)
+        return 2
+    if a.changed and a.targets:
+        print("usage error: --changed takes no TARGET", file=sys.stderr)
+        return 2
+    if a.base and not a.changed:
+        print("usage error: --base only goes with --changed", file=sys.stderr)
+        return 2
+    exts = EXT[a.kind]
+    try:
+        files = changed(a.base, exts) if a.changed else expand(a.targets, exts)
+    except FileNotFoundError as e:
+        print("usage error: no such file or directory: %s" % e, file=sys.stderr)
+        return 2
+    except (RuntimeError, OSError) as e:
+        print("harness-check: %s" % e, file=sys.stderr)
+        return 2
+    bad = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        for f in files:
+            try:
+                problem = CHECKS[a.kind](f, tmp)
+            except OSError as e:
+                problem = "unreadable: %s" % e.__class__.__name__
+            if problem:
+                bad += 1
+                print("%s: %s" % (f, problem))
+    if bad:
+        print("harness-check %s: %d of %d file(s) failed" % (a.kind, bad, len(files)))
+        return 1
+    print("harness-check %s: %d file(s) OK" % (a.kind, len(files)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

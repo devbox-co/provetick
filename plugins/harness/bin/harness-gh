@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""harness-gh: the few gh calls the deliver step makes, still working inside Claude Code's
+sandbox.
+
+    harness-gh pr create --title T --body-file F [--base B] [--head H] [--draft] [--repo O/R] [--ticket T-n]
+    harness-gh pr edit N [--title T] [--body-file F] [--repo O/R] [--ticket T-n]
+    harness-gh pr view N [--repo O/R]
+    harness-gh issue create --title T --body-file F [--label L]... [--repo O/R]
+    harness-gh issue comment N --body-file F [--repo O/R]
+
+Each call runs gh first. Only when THAT call failed with a recognised sandbox error (harness_lib.
+sandbox: the keychain read or the certificate check, so gh sent nothing) does the same call go to
+the GitHub REST API (harness_lib.ghrest: always https://api.github.com, curl with its config on
+stdin, else Python's urllib). Never after a timeout or any other failure: gh may already have
+created the pull request or posted the comment, and a retry could do it twice. The REST answer is
+printed in gh's shape, so a caller cannot tell which path ran (a note on stderr says so).
+
+The token (GH_TOKEN, GITHUB_TOKEN or `gh auth token`) is never printed, logged, written to a file or
+put on a command line. A body comes only from a file (`--body-file F`, or `-` for stdin); `--body
+TEXT` is refused. The repo is --repo, else the origin remote when it is on github.com; OWNER/REPO
+and branch names are checked before anything runs.
+
+pr create: --head defaults to the current branch, --base to origin's default branch
+(refs/remotes/origin/HEAD); both are passed to gh too, so gh never prompts. Prints the PR URL.
+pr edit:   the title and/or the body. Prints the PR URL.
+pr view:   one JSON object {"headRefName", "headRefOid", "isDraft", "state", "url"}; state is OPEN,
+           CLOSED or MERGED.
+
+Verify-head check (pr create and pr edit): before publishing, the ticket's committed record
+(<paths.work>/active|archive/<T-n>.md in the PR head commit; the working-tree file when the record is
+not committed) is compared with the PR head (`git rev-parse` of --head, else HEAD). A warning line
+on stderr when no verify run is recorded, when the recorded result is not PASSED, when the verify
+head is not in the branch's history, or when files outside the ticket records changed after it
+(ticket records = the same excludes as ticket-state's fingerprint, profile.fingerprint_excludes: the
+work folder and paths.decisions, facts and glossary; unless verify ran on an uncommitted tree that is now the PR head: HEAD is the PR head, the tree is
+clean outside the ticket records and `ticket-state fingerprint --scope <id>` equals the recorded
+verify_fingerprint).
+The ticket is --ticket, else the first <prefix>-<digits> in the branch name. A warning never
+blocks the call.
+
+Environment: HARNESS_GH_TIMEOUT (seconds for the gh call, default 60).
+Exit: 0 done, 1 the call failed (gh's or the API's message on stderr), 2 usage.
+Python 3.9 standard library only.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+
+import argparse  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+
+from harness_lib import ghrest, hookio, profile, sandbox  # noqa: E402
+
+TOOL = "harness-gh"
+BODY_MAX = 65536          # GitHub's body limit, in characters
+REST_TIMEOUT = 30.0
+REMOTE_RE = re.compile(r"^(?:https://(?:[^@/]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                       r"([^/]+/[^/]+?)(?:\.git)?/?$")
+
+
+class Usage(Exception):
+    pass
+
+
+def note(text):
+    sys.stderr.write("%s: %s\n" % (TOOL, text))
+
+
+def git(*args, cwd=None):
+    rc, out, _ = hookio.run(["git"] + list(args), cwd=cwd, timeout=10)
+    return (out or "").strip() if rc == 0 else None
+
+
+def gh_timeout():
+    try:
+        value = float(os.environ.get("HARNESS_GH_TIMEOUT") or 60)
+    except ValueError:
+        value = 60.0
+    return max(1.0, min(value, 600.0))
+
+
+# ------------------------------------------------------------------------------- arguments
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Usage(message)
+
+
+def parser_for(kind, op):
+    p = Parser(prog="%s %s %s" % (TOOL, kind, op), allow_abbrev=False, add_help=False)
+    p.add_argument("--repo", "-R")
+    if op in ("edit", "view", "comment"):
+        p.add_argument("number")
+    if op in ("create", "edit"):
+        p.add_argument("--title", "-t")
+        p.add_argument("--body-file", "-F")
+        p.add_argument("--body", "-b")       # refused below, named so the message is clear
+    if kind == "pr" and op in ("create", "edit"):
+        p.add_argument("--ticket")
+    if kind == "pr" and op == "create":
+        p.add_argument("--base", "-B")
+        p.add_argument("--head", "-H")
+        p.add_argument("--draft", "-d", action="store_true")
+    if kind == "issue" and op == "create":
+        p.add_argument("--label", "-l", action="append", default=[])
+    if op == "comment":
+        p.add_argument("--body-file", "-F")
+        p.add_argument("--body", "-b")
+    return p
+
+
+OPS = {("pr", "create"), ("pr", "edit"), ("pr", "view"), ("issue", "create"), ("issue", "comment")}
+
+
+def read_body(path):
+    if path is None:
+        return None
+    try:
+        if path == "-":
+            text = sys.stdin.read()
+        else:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read(BODY_MAX + 1)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Usage("cannot read the body file %s (%s)" % (path, exc.__class__.__name__))
+    if len(text) > BODY_MAX:
+        raise Usage("the body is over %d characters (GitHub's limit)" % BODY_MAX)
+    return text
+
+
+def origin_repo(root):
+    url = git("remote", "get-url", "origin", cwd=root) or ""
+    m = REMOTE_RE.match(url.strip())
+    return m.group(1) if m else None
+
+
+def default_base(root):
+    ref = git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", cwd=root) or ""
+    return ref.split("/", 1)[1] if ref.startswith("origin/") else None
+
+
+def build(kind, op, a, root):
+    """(gh argv without "gh", stdin text) for the call, after every check."""
+    if getattr(a, "body", None) is not None:
+        raise Usage("--body is refused: write the body to a file and pass --body-file FILE (or - for stdin)")
+    repo = a.repo or origin_repo(root)
+    if not repo:
+        raise Usage("pass --repo OWNER/REPO (the origin remote is not a github.com repository)")
+    if not ghrest.valid_repo(repo):
+        raise Usage("--repo must be OWNER/REPO, got %r" % repo)
+    if getattr(a, "number", None) is not None and not re.match(r"^[1-9][0-9]{0,9}$", a.number):
+        raise Usage("the number must be a positive integer, got %r" % a.number)
+    body = read_body(getattr(a, "body_file", None))
+    args = [kind, op] + ([a.number] if getattr(a, "number", None) else []) + ["--repo", repo]
+    if op == "view":
+        return args + ["--json", ",".join(ghrest.PR_FIELDS)], None
+    if op in ("create", "comment") and body is None:
+        raise Usage("--body-file FILE (or - for stdin) is required")
+    if op == "create" and not (a.title or "").strip():
+        raise Usage("--title is required")
+    if op == "edit" and a.title is None and body is None:
+        raise Usage("give --title and/or --body-file")
+    if kind == "pr" and op == "create":
+        head = a.head or git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
+        base = a.base or default_base(root)
+        if not head or head == "HEAD":
+            raise Usage("pass --head BRANCH (no current branch)")
+        if not base:
+            raise Usage("pass --base BRANCH (origin's default branch is not known here)")
+        for name, value in (("--head", head), ("--base", base)):
+            if not ghrest.valid_branch(value) or (name == "--base" and ":" in value):
+                raise Usage("%s is not a valid branch name: %r" % (name, value))
+        args += ["--base", base, "--head", head]
+        if a.draft:
+            args.append("--draft")
+        a.head = head
+    if getattr(a, "title", None) is not None:
+        args += ["--title", a.title]
+    for label in getattr(a, "label", None) or []:
+        args += ["--label", label]
+    if body is not None:
+        args += ["--body-file", "-"]
+    return args, body
+
+
+# ------------------------------------------------------------------------- verify-head check
+
+def ticket_from_branch(branch, prefix):
+    m = re.search(r"(?:^|[/_-])(%s-\d+)(?=$|[-_/.])" % re.escape(prefix), branch or "")
+    return m.group(1) if m else None
+
+
+def frontmatter(text):
+    lines = (text or "").split("\n")
+    if not lines or lines[0] != "---":
+        return {}
+    fm = {}
+    for line in lines[1:]:
+        if line == "---":
+            break
+        k, sep, v = line.partition(":")
+        if sep:
+            fm[k.strip()] = v.strip()
+    return fm
+
+
+def committed_record(root, sha, work, tid):
+    """(frontmatter, where) of the ticket record: in commit sha, else the working tree; (None, "")."""
+    for sub in ("active", "archive"):
+        rel = "%s/%s/%s.md" % (work, sub, tid)
+        text = git("show", "%s:%s" % (sha, rel), cwd=root)
+        if text is not None:
+            return frontmatter(text), "the committed record %s" % rel
+    for sub in ("active", "archive"):
+        rel = "%s/%s/%s.md" % (work, sub, tid)
+        try:
+            with open(os.path.join(root, rel), encoding="utf-8") as fh:
+                return frontmatter(fh.read()), "%s (working tree; not committed on the branch)" % rel
+        except OSError:
+            continue
+    return None, ""
+
+
+def same_content(root, tid, excludes, head, recorded):
+    """True when verify ran on an uncommitted tree whose content is exactly the PR head: HEAD is
+    the PR head, nothing outside the ticket records is uncommitted, and `ticket-state fingerprint
+    --scope <id>` (the fingerprint verify records) equals the recorded verify_fingerprint."""
+    if not recorded or git("rev-parse", "--verify", "HEAD", cwd=root) != head:
+        return False
+    status = git("status", "--porcelain", "--untracked-files=normal", "--", ".", *excludes, cwd=root)
+    if status is None or status.strip():
+        return False
+    rc, out, _ = hookio.run([sys.executable, hookio.ticket_state_cli(root), "fingerprint", "--scope", tid],
+                            cwd=root, timeout=60)
+    return rc == 0 and (out or "").strip() == recorded.strip()
+
+
+def verify_head_lines(root, ticket, branch):
+    """The check's stderr lines: ("ok", text) or ("warning", text)."""
+    prof = profile.load(root)
+    work = str((prof.get("paths") or {}).get("work") or "docs/work").strip().strip("/") or "docs/work"
+    prefix = str(prof.get("ticketPrefix") or "T").strip() or "T"
+    tid = ticket or ticket_from_branch(branch, prefix)
+    if not tid:
+        return [("note", "verify-head check skipped: no --ticket and no %s-<n> in the branch name" % prefix)]
+    if not re.match(r"^%s-\d+$" % re.escape(prefix), tid):
+        raise Usage("--ticket must look like %s-<digits>, got %r" % (prefix, tid))
+    local = branch.split(":", 1)[-1] if branch else ""
+    head = (git("rev-parse", "--verify", "--quiet", local + "^{commit}", cwd=root) if local else None) \
+        or git("rev-parse", "--verify", "HEAD", cwd=root)
+    if not head:
+        return [("warning", "%s: verify-head check skipped: no commit for the PR head" % tid)]
+    fm, where = committed_record(root, head, work, tid)
+    rerun = ("Re-run `verify --ticket %s` and commit the record, or record why not: "
+             "`ticket-state append %s evidence \"verify not re-run after <sha>: <reason>\"`." % (tid, tid))
+    if fm is None:
+        return [("warning", "%s: no ticket record in %s/active or archive at the PR head %s. %s"
+                 % (tid, work, head[:10], rerun))]
+    vh, result = fm.get("verify_head", ""), fm.get("verify_result", "")
+    out = []
+    if not vh:
+        return [("warning", "%s: %s has no verify run recorded. %s" % (tid, where, rerun))]
+    if result and result != "PASSED":
+        out.append(("warning", "%s: %s says verify %s (on %s)." % (tid, where, result, vh[:10])))
+    if vh == head:
+        return out or [("ok", "%s: verify head %s in %s is the PR head" % (tid, head[:10], where))]
+    known = git("cat-file", "-e", vh + "^{commit}", cwd=root) is not None
+    if not known or git("merge-base", "--is-ancestor", vh, head, cwd=root) is None:
+        out.append(("warning", "%s: the verify head %s in %s is not in the history of the PR head %s "
+                    "(rebased or amended after verify). %s" % (tid, vh[:10], where, head[:10], rerun)))
+        return out
+    warns = []
+    excludes = profile.fingerprint_excludes(prof, root, warns)   # the same paperwork excludes as ticket-state
+    changed = git("diff", "--name-only", vh, head, "--", ".", *excludes, cwd=root)
+    files = [f for f in (changed or "").splitlines() if f.strip()]
+    if changed is None:
+        out.append(("warning", "%s: could not compare the verify head %s with the PR head %s. %s"
+                    % (tid, vh[:10], head[:10], rerun)))
+    elif files and same_content(root, tid, excludes, head, fm.get("verify_fingerprint", "")):
+        out.append(("ok", "%s: verify ran on the uncommitted tree that is now the PR head %s (fingerprint "
+                    "matches %s)" % (tid, head[:10], where)))
+    elif files:
+        shown = ", ".join(files[:3]) + (" and %d more" % (len(files) - 3) if len(files) > 3 else "")
+        out.append(("warning", "%s: the verify head %s in %s is older than the PR head %s: %d file(s) "
+                    "changed after verify (%s). The evidence is stale. %s"
+                    % (tid, vh[:10], where, head[:10], len(files), shown, rerun)))
+    elif not out:
+        out.append(("ok", "%s: verify head %s in %s; only ticket records changed up to the PR head %s"
+                    % (tid, vh[:10], where, head[:10])))
+    return [("warning", "%s: %s" % (tid, w)) for w in warns] + out   # a refused exclude (fail closed)
+
+
+# ------------------------------------------------------------------------------------- run
+
+def run_call(args, body):
+    """gh, then the REST API only after a recognised sandbox error. (rc, stdout, stderr, via)."""
+    rc, out, err = hookio.run(["gh"] + args, timeout=gh_timeout(), stdin_text=body)
+    if rc in (0, None):
+        if rc is None:
+            err = (err or "") + "\n%s: gh did not finish (timeout or not runnable); no retry, it may " \
+                "already have acted: check with `harness-gh pr view` or on GitHub" % TOOL
+        return rc, out, err, "gh"
+    kind = sandbox.kind(out, err, run=lambda argv: hookio.run(argv, timeout=10))
+    if not kind:
+        return rc, out, err, "gh"
+    note("gh was blocked by the sandbox (%s), so nothing was sent; sending the same call through the "
+         "GitHub REST API" % kind)
+    try:
+        rest = ghrest.call(list(args), lambda argv: hookio.run(argv, timeout=10), stdin_text=body,
+                           timeout=REST_TIMEOUT)
+    except Exception as exc:
+        return 1, "", "GitHub REST API: failed (%s)" % exc.__class__.__name__, "rest"
+    if rest is None:
+        return 1, "", ("no token for the REST fallback: set GH_TOKEN (for example `export GH_TOKEN=$(gh auth "
+                       "token)` in your own terminal) or run gh outside the sandbox. %s"
+                       % sandbox.message(kind)), "none"
+    rc, out, err = rest
+    if rc != 0 and "no answer" in (err or "") and args[:2] != ["pr", "view"]:
+        err += "; the call may still have reached GitHub: check with `harness-gh pr view` before retrying"
+    return rc, out, err, "rest"
+
+
+def normalise_view(out):
+    try:
+        doc = json.loads(out or "")
+    except ValueError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    return json.dumps({f: doc.get(f) for f in ghrest.PR_FIELDS}, sort_keys=True)
+
+
+def main(argv):
+    if len(argv) < 2 or argv[0] in ("-h", "--help"):
+        sys.stdout.write(__doc__)
+        return 0 if argv[:1] in (["-h"], ["--help"]) else 2
+    kind, op = argv[0], argv[1]
+    if (kind, op) not in OPS:
+        sys.stderr.write("%s: unknown command %s %s (see --help)\n" % (TOOL, kind, op))
+        return 2
+    root = git("rev-parse", "--show-toplevel") or os.getcwd()
+    try:
+        a = parser_for(kind, op).parse_args(argv[2:])
+        args, body = build(kind, op, a, root)
+        if kind == "pr" and op in ("create", "edit"):
+            branch = a.head if op == "create" else git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
+            for level, text in verify_head_lines(root, a.ticket, branch or ""):
+                note(("warning: " if level == "warning" else "") + text)
+    except Usage as exc:
+        sys.stderr.write("%s: %s\n" % (TOOL, exc))
+        return 2
+    rc, out, err, via = run_call(args, body)
+    if rc == 0 and op == "view":
+        shaped = normalise_view(out)
+        if shaped is None:
+            sys.stderr.write("%s: unreadable pr view answer\n" % TOOL)
+            return 1
+        out = shaped + "\n"
+    if out:
+        sys.stdout.write(out if out.endswith("\n") else out + "\n")
+    if err and err.strip():
+        sys.stderr.write(err if err.endswith("\n") else err + "\n")
+    if rc == 0 and via == "rest":
+        note("done through the GitHub REST API (gh was blocked by the sandbox)")
+    return 0 if rc == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""harness-env: use the project's env files (default .env.local) without showing their values.
+
+    harness-env names                 key names only, sorted, from every env file
+    harness-env path                  which files are used, one per line (says when one is the
+                                      main checkout's copy)
+    harness-env check KEY...          present / missing per key (exit 1 when any is missing)
+    harness-env run [--override] -- CMD [ARGS...]
+                                      run CMD with the files' values added to the environment
+                                      (an already-set variable wins unless --override)
+
+The files are the profile's envFiles `local` (default .env.local) and then each `also` entry. A key
+set in more than one file takes the value of `local`, then of the earliest `also` entry. In a git
+worktree a gitignored env file is not checked out, so the main checkout's copy is used
+(harness_lib.envfile). This tool never prints a value.
+Exit: 0 ok, 1 no file at all / missing key, 2 usage.
+"""
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))  # noqa: E401,E702
+
+from harness_lib import hookio as io, envfile, profile  # noqa: E402
+
+USAGE = ("usage: harness-env [--root DIR] names | path | check KEY... | "
+         "run [--override] -- CMD [ARGS...]")
+
+
+def _root(argv):
+    if argv[:1] == ["--root"] and len(argv) >= 2:
+        return os.path.realpath(argv[1]), argv[2:]
+    return io.project_root(), argv
+
+
+def _missing_file(root):
+    rel = profile.load(root).get("envFiles", {}).get("local") or ".env.local"
+    print("harness-env: no %s in %s (or its main checkout)" % (rel, root), file=sys.stderr)
+    return 1
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    root, argv = _root(argv)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE, file=sys.stderr if not argv else sys.stdout)
+        return 2 if not argv else 0
+    cmd, rest = argv[0], argv[1:]
+    found = envfile.files(root)
+    path = found[0] if found else None
+    if cmd == "names":
+        if not path:
+            return _missing_file(root)
+        for name in envfile.names(root):
+            print(name)
+        return 0
+    if cmd == "path":
+        if not path:
+            return _missing_file(root)
+        for p in found:
+            inside = io.rel_to_root(os.path.realpath(p), root) is not None
+            print(p + ("" if inside else "  (the main checkout's copy: this is a worktree)"))
+        return 0
+    if cmd == "check":
+        if not rest:
+            print(USAGE, file=sys.stderr)
+            return 2
+        env = envfile.read(root)
+        missing = 0
+        for key in rest:
+            if key not in env:
+                state = "missing"
+                missing += 1
+            elif env[key] == "":
+                state = "present (empty)"
+            else:
+                state = "present"
+            print("%s %s" % (key, state))
+        if not path:
+            _missing_file(root)
+        return 1 if missing else 0
+    if cmd == "run":
+        override = False
+        if rest[:1] == ["--override"]:
+            override, rest = True, rest[1:]
+        if rest[:1] == ["--"]:
+            rest = rest[1:]
+        if not rest:
+            print(USAGE, file=sys.stderr)
+            return 2
+        if not path:
+            return _missing_file(root)
+        child = dict(os.environ)
+        for key, val in envfile.read(root).items():
+            if override or key not in child:
+                child[key] = val
+        try:
+            os.execvpe(rest[0], rest, child)
+        except OSError as exc:
+            print("harness-env: cannot run %s: %s" % (rest[0], exc.__class__.__name__), file=sys.stderr)
+            return 127
+    print(USAGE, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

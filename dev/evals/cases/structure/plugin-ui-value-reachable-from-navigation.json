@@ -1,0 +1,8 @@
+{
+  "id": "plugin-ui-value-reachable-from-navigation",
+  "kind": "structure",
+  "description": "Issue #41: the verifier treats a new user-facing value seen only by URL, in data or in logs as a gap.",
+  "check": "contains",
+  "path": "agents/verifier.md",
+  "value": "A new user-facing value must be reachable from the app's navigation"
+}

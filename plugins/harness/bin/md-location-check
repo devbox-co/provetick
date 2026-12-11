@@ -1,0 +1,4 @@
+#!/bin/sh
+# Deprecated in 0.4.0, removed in 0.5.0: use `docs-lint location`.
+echo "md-location-check is deprecated: use 'docs-lint location' (this shim goes away in 0.5.0)" >&2
+exec "$(dirname "$0")/docs-lint" location "$@"

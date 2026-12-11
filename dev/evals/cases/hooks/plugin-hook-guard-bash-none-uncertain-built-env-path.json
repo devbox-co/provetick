@@ -1,0 +1,23 @@
+{
+  "id": "plugin-hook-guard-bash-none-uncertain-built-env-path",
+  "kind": "hook",
+  "description": "R1 (0.3.1): the same run-time path (rule protected-path-unresolved) is uncertain, so at the default switches the hook gives no decision and Claude Code's permission flow (the auto-mode classifier) decides. The stage comes from the environment at run time (a literal stage is resolved and denied: plugin-hook-guard-bash-deny-inline-script-literal-env-path).",
+  "hook": "{PLUGIN}/hooks/guard-bash.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 - <<'EOF'\nimport os\nstage = os.environ['STAGE']\nopen('.env.' + stage + '.local', 'w').write('x')\nEOF"
+    }
+  },
+  "fixture": {
+    "files": {
+      ".claude/harness-profile.json": "{\n  \"guards\": {\n    \"protectedPaths\": [\n      {\n        \"id\": \"env-any-local\",\n        \"glob\": \".env.*.local\",\n        \"decision\": \"deny\",\n        \"reason\": \"local env files hold secrets.\"\n      }\n    ]\n  }\n}\n"
+    }
+  },
+  "expect": {
+    "decision": "none"
+  }
+}

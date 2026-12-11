@@ -1,0 +1,1408 @@
+#!/usr/bin/env python3
+"""harness-doctor: is the harness installed, wired and switched on for THIS project? Read-only.
+
+    harness-doctor [--json] [--root DIR] [--offline]
+
+One line per check, each with a mark and, when something is wrong, a one-line fix:
+  ✓ ok     ⚠ works, but worth fixing     ✗ broken: the harness is not protecting you
+(OK / WARN / FAIL when the terminal cannot print the marks; --json gives status ok|warn|fail.)
+
+Checks
+  python       the `python3` the hooks run is 3.9 or newer (✗ older or missing).
+  version      this plugin's version against the profile's minVersion (✗ older) and against the
+               marketplace copy on this machine (<plugins root>/marketplaces/<marketplace>, found
+               through known_marketplaces.json; ⚠ newer there). Fix: `claude plugin update`.
+  restart      only when this project's installed_plugins.json record (here, else the main
+               checkout's, else user scope; harness_lib.pluginversion) is newer than the copy this
+               session runs: an update landed after the session started (⚠ restart Claude Code /
+               VS Code Reload Window). Another project's record never counts.
+  claude-code  only when the profile sets session.minClaudeCode: the running Claude Code version
+               ($CLAUDE_CODE_EXECPATH --version, `claude --version`, or AI_AGENT) below it ✗,
+               not found ⚠ (harness_lib.watch.claude_code_version).
+  cache        more than one cached version under <plugins root>/cache/<marketplace>/harness/ (⚠):
+               a `harness/*/bin/...` path then fails; the fix is the version-proof line.
+  registered   installed_plugins.json has a harness entry for this project: scope "user", or a
+               projectPath equal to this folder (✓), or only to the main checkout of this worktree
+               (⚠, Claude Code may not load it here), else ✗.
+  stale        entries whose projectPath no longer exists (removed worktrees; ⚠ leftovers). The fix
+               is `claude plugin uninstall ... --scope project --keep-data` from a recreated empty
+               folder, or deleting the record by hand; never an uninstall without --keep-data (it
+               deletes the data folder every project shares: consent, stats, queued feedback).
+  enabled      enabledPlugins in managed, .claude/settings.local.json, .claude/settings.json and
+               ~/.claude/settings.json, highest first: false at the winning level ✗, not listed ⚠.
+  hooks        hooks/hooks.json parses and every script it names exists (✗).
+  hook-import  every hook script loads in ONE `python3` run (✗ a script that does not import).
+  guard-bash   a dry PreToolUse payload (`echo harness-doctor`) to hooks/guard-bash.py: no output
+               within 2 s ✓, slower or not answered in time ⚠, a decision or crash ✗. Runs with a temp
+               CLAUDE_PLUGIN_DATA, so nothing is logged or counted.
+  switches     a safety switch (hard_stops, git_destructive, self_protect, egress_guard,
+               secret_scan_writes, secret_scan_commits, prompt_secrets, install_guard) set "off"
+               (⚠), naming the file that set it: the team file .claude/switches.json (committed) or
+               the local switches.local.json (this machine; a worktree reads the main checkout's).
+               A file that is not valid JSON (⚠: the guards skip it). HARNESS_SWITCHES=defaults is
+               named.
+  profile      .claude/harness-profile.json: missing ⚠; a type error under guards/mainBranches ✗
+               (the guards then ask for everything); another type error ⚠.
+  double-hooks the repo's .claude/settings.json or settings.local.json still runs its own copy of
+               a plugin hook (same script name, or a .claude/hooks/ script): every check fires twice ✗.
+  gh-login     `gh auth status` (⚠ no gh / not logged in: auto-update of the plugin may fail;
+               ⚠ the macOS sandbox blocks gh's keychain read or certificate check: keychain /
+               "Module Directory Service" / x509 OSStatus -26276 in gh's output; the fix line is
+               the sandbox fallback, not a new login).
+  setup-git    git's github.com credential helper is gh (⚠ else).
+  repo-access  `gh repo view <plugin repo>` (⚠ no access; ⚠ not checked when the sandbox blocks gh).
+  stats        consent and admin key, from `harness-report status` (no network): stale consent or a
+               key that does not match its pin ⚠; no consent is fine (sharing is optional).
+  crashes      errors.jsonl lines from the last 7 days (⚠ any).
+  statusline   the winning statusLine (local, project, user settings): none ⚠; the harness shim
+               missing or not executable ⚠; your own command ✓ (never printed).
+  models       each agent's `model:` frontmatter is haiku, sonnet, opus, fable or inherit, or a full
+               model id such as claude-opus-5-5 (⚠ else).
+  model-env    CLAUDE_CODE_SUBAGENT_MODEL, ANTHROPIC_BASE_URL, ANTHROPIC_DEFAULT_{OPUS,SONNET,
+               HAIKU}_MODEL set in the environment or a settings "env" block (⚠; only "set" is shown,
+               never the value).
+  worktree-env an env file the profile names (envFiles key local, default .env.local, and each
+               envFiles.also entry) exists but .worktreeinclude does not list it, so a new
+               worktree starts without it (⚠).
+  worktree-writable  a sandbox.filesystem.denyWrite entry (any settings level) that covers
+               .claude/worktrees: `./.claude`, the repo, a folder above it or the worktrees folder
+               itself (✗: every Bash write in an agent worktree fails, and a local allowWrite
+               cannot override it). The fix line is the narrow list: settings*.json,
+               switches*.json, skills, rules, agents, hooks, harness-profile.json, the facts file.
+  ask-rules    a project .claude/settings.json or settings.local.json permissions.ask rule on
+               `git commit`, `git push` (feature branches) or `gh pr create` (⚠, one line with the fix:
+               a content-scoped ask always prompts, even in auto mode and over an allow rule). Asks on
+               a push to main/master/production or a force push are fine and not reported.
+  worktree-folder  the sibling worktree folder ../<repo>-wt exists but no settings
+               permissions.additionalDirectories entry covers it (⚠: agents working there stop on a
+               permission prompt; harness-setup --write --accept-allow adds it). No line without
+               the folder.
+  git-hooks    a repo git hook (the executable files in the hooks folder git uses here, after
+               core.hooksPath, and the top-level .husky/ files) runs a command that a settings
+               permissions.deny Bash rule names (a policy conflict), or a package manager (npm, npx,
+               yarn, pnpm, bun) or docker that the sandbox blocks when `git commit` (or push) runs
+               sandboxed (not in sandbox.excludedCommands): ⚠, every commit fails. The fix says
+               `--no-verify` is allowed only for this reported conflict and is recorded in the ticket.
+  docker       only when the project uses docker (Dockerfile or compose file) or the profile sets
+               verify.containerPrefix: running containers named <prefix>* (verify.containerPrefix,
+               else the profile's project, else the folder name) from `docker ps` (⚠ with the
+               `docker stop` line for the owner; the doctor never stops one). Docker missing, the
+               daemon off or the sandbox blocking its socket: not checked, with the owner's
+               `docker ps` / `docker stop` lines.
+  dependency-dirs  only when the profile lists verify.baselineDependencyDirs, or the repo root has a
+               package.json (then node_modules): a listed folder missing here (⚠, usual in a new
+               worktree): verify marks the checks that need it NOT AVAILABLE; the fix is to install
+               here, or link it from the main checkout.
+  worktrees    `harness-worktrees list --json`: checkouts, how many prune would remove (merged or
+               pushed, clean, under .claude/worktrees/ or ../<repo>-wt/), how many hold uncommitted
+               work (⚠ when one can be removed, with the prune command).
+  layout       harness-check layout's problems (⚠).
+
+Fast: the GitHub calls, docker ps, the worktree listing, the hook import and the guard-bash dry run start together and are
+waited for at most --budget seconds in all (default 2.0); a check not answered by then is ⚠ "not
+checked in time". --offline skips the GitHub calls. Never writes a file, never prints a token,
+an env value or a settings command line, never runs a fix (settings --write, consent, gh auth
+login are the person's).
+Paths: <plugins root> is CLAUDE_CODE_PLUGIN_CACHE_DIR, else ~/.claude/plugins;
+HARNESS_INSTALLED_PLUGINS moves installed_plugins.json; HARNESS_MANAGED_SETTINGS moves the
+managed settings file (default /Library/Application Support/ClaudeCode/managed-settings.json on
+macOS, /etc/claude-code/managed-settings.json elsewhere).
+Exit: 0 no ✗ (warnings allowed), 1 at least one ✗, 2 usage.
+"""
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))  # noqa: E401,E702
+
+import argparse  # noqa: E402
+import datetime  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import shlex  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+
+from harness_lib import hookio as io, profile, errors, sandbox, layout, stats, pluginversion, depdirs  # noqa: E402
+
+PLUGIN_ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+OK, WARN, FAIL = "ok", "warn", "fail"
+MARKS = {OK: "✓", WARN: "⚠", FAIL: "✗"}
+PLAIN = {OK: "OK  ", WARN: "WARN", FAIL: "FAIL"}
+SAFETY_SWITCHES = ("hard_stops", "git_destructive", "self_protect", "egress_guard", "secret_scan_writes",
+                   "secret_scan_commits", "prompt_secrets", "install_guard",
+                   "prod_db", "prod_remote", "deploys", "sends_money", "secret_files")   # group switches
+MODEL_NAMES = ("haiku", "sonnet", "opus", "fable", "mythos", "inherit")
+MODEL_ENV = (
+    ("CLAUDE_CODE_SUBAGENT_MODEL", "every subagent runs on that one model instead of the table above"),
+    ("ANTHROPIC_BASE_URL", "requests go to a proxy, not straight to Anthropic"),
+    ("ANTHROPIC_DEFAULT_OPUS_MODEL", "the opus alias is remapped to another model"),
+    ("ANTHROPIC_DEFAULT_SONNET_MODEL", "the sonnet alias is remapped to another model"),
+    ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "the haiku alias is remapped to another model"),
+)
+CRASH_DAYS = 7
+DRY_RUN_SLOW = 2.0
+DEFAULT_BUDGET = 2.0
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+VERSION_DIR_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$")
+SCRIPT_RE = re.compile(r"\$\{?CLAUDE_PLUGIN_ROOT\}?/([A-Za-z0-9_./-]+\.py)")
+IMPORT_PROBE = r"""
+import importlib.machinery, importlib.util, json, os, sys
+sys.dont_write_bytecode = True
+bad = []
+for i, path in enumerate(sys.argv[1:]):
+    try:
+        loader = importlib.machinery.SourceFileLoader("harness_doctor_probe_%d" % i, path)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        loader.exec_module(importlib.util.module_from_spec(spec))
+    except BaseException as exc:
+        bad.append([os.path.basename(path), exc.__class__.__name__])
+print(json.dumps({"python": list(sys.version_info[:3]), "bad": bad}))
+"""
+
+
+# ------------------------------------------------------------------------------------ helpers
+
+def read_json(path):
+    """(data, None) or (None, "missing" | "unreadable")."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh), None
+    except FileNotFoundError:
+        return None, "missing"
+    except (OSError, ValueError):
+        return None, "unreadable"
+
+
+def plugins_root():
+    return errors._plugins_root()
+
+
+def registry_path():
+    return os.environ.get("HARNESS_INSTALLED_PLUGINS") or os.path.join(plugins_root(), "installed_plugins.json")
+
+
+def managed_settings_path():
+    env = os.environ.get("HARNESS_MANAGED_SETTINGS")
+    if env:
+        return env
+    if sys.platform == "darwin":
+        return "/Library/Application Support/ClaudeCode/managed-settings.json"
+    return "/etc/claude-code/managed-settings.json"
+
+
+def home_settings_path():
+    return os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
+
+
+def settings_scopes(root):
+    """[(label, path, dict)] highest precedence first; unreadable or missing files are {}."""
+    out = []
+    for label, path in (("managed settings", managed_settings_path()),
+                        (".claude/settings.local.json", os.path.join(root, ".claude", "settings.local.json")),
+                        (".claude/settings.json", os.path.join(root, ".claude", "settings.json")),
+                        ("~/.claude/settings.json", home_settings_path())):
+        data, _ = read_json(path)
+        out.append((label, path, data if isinstance(data, dict) else {}))
+    return out
+
+
+def main_checkout(root):
+    """The main checkout's folder when root is a linked git worktree, else None."""
+    rc, out, _ = io.run(["git", "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=2)
+    if rc != 0 or not out.strip():
+        return None
+    common = os.path.normpath(out.strip())
+    if os.path.basename(common) != ".git":
+        return None
+    main = os.path.realpath(os.path.dirname(common))
+    return main if main != os.path.realpath(root) else None
+
+
+def running_version():
+    data, _ = read_json(os.path.join(PLUGIN_ROOT, ".claude-plugin", "plugin.json"))
+    v = data.get("version") if isinstance(data, dict) else None
+    return v if isinstance(v, str) and VERSION_DIR_RE.match(v) else "0.0.0"
+
+
+def harness_entries(registry):
+    """[(key, record)] for every harness@<marketplace> record in installed_plugins.json."""
+    plugins = registry.get("plugins") if isinstance(registry, dict) else None
+    out = []
+    if not isinstance(plugins, dict):
+        return out
+    for key, recs in plugins.items():
+        if isinstance(key, str) and key.startswith("harness@"):
+            for rec in recs if isinstance(recs, list) else [recs]:
+                if isinstance(rec, dict):
+                    out.append((key, rec))
+    return out
+
+
+def marketplace_name(entries):
+    """From this plugin's path (.../cache/<mkt>/harness/<version>), else the registry key."""
+    parts = os.path.normpath(PLUGIN_ROOT).split(os.sep)
+    if len(parts) >= 4 and parts[-4] == "cache" and parts[-2] == "harness" and NAME_RE.match(parts[-3]):
+        return parts[-3]
+    for key, _ in entries:
+        name = key.split("@", 1)[1]
+        if NAME_RE.match(name):
+            return name
+    return None
+
+
+def proof_line(mkt, tool="harness-report", args="status"):
+    return ('H=$(ls -d ~/.claude/plugins/cache/%s/harness/*/ | sort -V | tail -1); "${H}bin/%s" %s'
+            % (mkt or "<marketplace>", tool, args))
+
+
+def setup_fix(mkt):
+    """The settings fix: a person runs it themselves, in a terminal (a `!` line runs only in the
+    terminal version of Claude Code; the VS Code chat sends it to Claude as text)."""
+    return ("run `harness-setup` (dry run), then run it in a terminal (VS Code: Ctrl+` opens one): "
+            "%s (in the terminal version of Claude Code you can also type `! harness-setup --write` "
+            "at the prompt)" % proof_line(mkt, tool="harness-setup", args="--write"))
+
+
+class Job:
+    """A subprocess started now and collected later under the shared deadline."""
+
+    def __init__(self, argv, stdin_text="", env=None, cwd=None):
+        self.out = self.err = ""
+        self.rc = None
+        self.error = None
+        self.started = time.monotonic()
+        self.elapsed = None
+        self.stdin_text = stdin_text
+        try:
+            self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, env=env, cwd=cwd, text=True,
+                                         errors="replace")
+        except OSError as exc:
+            self.proc = None
+            self.error = exc.__class__.__name__
+
+    def wait(self, deadline):
+        """Collect within the deadline: True when finished (rc set), False on time-out (killed)."""
+        if self.proc is None:
+            return True
+        try:
+            self.out, self.err = self.proc.communicate(self.stdin_text, timeout=max(0.05, deadline - time.monotonic()))
+            self.rc = self.proc.returncode
+            self.elapsed = time.monotonic() - self.started
+            return True
+        except subprocess.TimeoutExpired:
+            self.kill()
+            return False
+
+    def kill(self):
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.kill()
+                self.proc.communicate(timeout=1)
+            except Exception:
+                pass
+
+
+class Report:
+    def __init__(self):
+        self.checks = []
+
+    def add(self, cid, status, text, fix=""):
+        self.checks.append({"id": cid, "status": status, "text": io.clean(text, 400),
+                            "fix": io.clean(fix, 600)})
+
+    def count(self, status):
+        return sum(1 for c in self.checks if c["status"] == status)
+
+
+# ------------------------------------------------------------------------------------- checks
+
+def check_python(rep, probe, finished):
+    if probe is None or probe.error:
+        rep.add("python", FAIL, "no `python3` on PATH: every hook fails to start",
+                "install Python 3.9 or newer so `python3` is on PATH, then restart Claude Code")
+        return None
+    if not finished:
+        rep.add("python", WARN, "the hook interpreter did not answer in time (not checked)",
+                "run `python3 --version`")
+        return None
+    try:
+        data = json.loads(probe.out.strip().splitlines()[-1])
+        ver = tuple(int(x) for x in data["python"])
+    except Exception:
+        rep.add("python", FAIL, "`python3` did not run the hook probe",
+                "run `python3 --version`; reinstall Python 3.9 or newer")
+        return None
+    text = "python3 %s runs the hooks" % ".".join(str(x) for x in ver)
+    if ver < (3, 9):
+        rep.add("python", FAIL, text + " (3.9 or newer needed)", "install Python 3.9 or newer as `python3`")
+    else:
+        rep.add("python", OK, text)
+    return data
+
+
+def check_versions(rep, root, prof, mkt, main=None, registry=None):
+    have = running_version()
+    want = str(prof.get("minVersion") or "0.0.0")
+    update = ("type `claude plugin update harness@%s --scope project`, then restart Claude Code"
+              % (mkt or "<marketplace>"))
+    latest = pluginversion.marketplace_version(mkt)
+    installed = pluginversion.installed_version(root, main=main, registry=registry or {})
+    if pluginversion.restart_text(have, installed):
+        rep.add("restart", WARN, "harness %s is installed for this project, this session runs %s (an update "
+                "landed after the session started)" % (installed, have),
+                "restart Claude Code (VS Code: run Reload Window) to use %s" % installed)
+    vt = profile.version_tuple
+    parts = ["running %s" % have, "profile minVersion %s" % io.clean(want, 20)]
+    parts.append("marketplace copy %s" % latest if latest else "no marketplace copy found")
+    text = "; ".join(parts)
+    if vt(have) < vt(want):
+        rep.add("version", FAIL, text + ": older than the profile asks for", update)
+    elif latest and vt(have) < vt(latest):
+        rep.add("version", WARN, text + ": a newer version is on this machine", update)
+    elif not latest:
+        rep.add("version", WARN, text, "type `claude plugin marketplace update %s`" % (mkt or "<marketplace>")
+                if mkt else "install the plugin from its marketplace (/harness:setup)")
+    else:
+        rep.add("version", OK, text + " (marketplace copy as of its last refresh)")
+
+
+def check_claude_code(rep, prof, timeout=2.0):
+    """session.minClaudeCode against the running Claude Code (nothing when the key is not set)."""
+    cfg = prof.get("session")
+    want = cfg.get("minClaudeCode") if isinstance(cfg, dict) else None
+    if not isinstance(want, str) or not want.strip():
+        return
+    want = want.strip()
+    if not re.match(r"^\d+\.\d+\.\d+$", want):
+        rep.add("claude-code", WARN, "session.minClaudeCode %s is not X.Y.Z" % io.clean(want, 20),
+                "set it to a version such as 2.1.0 in .claude/harness-profile.json")
+        return
+    from harness_lib import watch
+    have = watch.claude_code_version(timeout=timeout)
+    if not have:
+        rep.add("claude-code", WARN, "Claude Code version not found (profile session.minClaudeCode %s)" % want,
+                "run `claude --version` and compare it by hand")
+    elif profile.version_tuple(have) < profile.version_tuple(want):
+        rep.add("claude-code", FAIL, "Claude Code %s is older than the profile's session.minClaudeCode %s"
+                % (have, want), "update Claude Code (`claude update`, or update the IDE extension), then restart it")
+    else:
+        rep.add("claude-code", OK, "Claude Code %s (profile session.minClaudeCode %s)" % (have, want))
+
+
+def check_cache(rep, mkt):
+    if not mkt:
+        return
+    d = os.path.join(plugins_root(), "cache", mkt, "harness")
+    try:
+        names = sorted((n for n in os.listdir(d) if VERSION_DIR_RE.match(n) and os.path.isdir(os.path.join(d, n))),
+                       key=profile.version_tuple)
+    except OSError:
+        names = []
+    if len(names) > 1:
+        rep.add("cache", WARN, "%d versions cached (%s): a `harness/*/bin/...` path fails in a plain terminal"
+                % (len(names), ", ".join(names)),
+                "use the version-proof line: %s" % proof_line(mkt))
+    else:
+        rep.add("cache", OK, "%d version cached" % len(names) if names else "no cached copy (loaded in place)")
+
+
+def check_registry(rep, root, main, entries, reg_err, mkt):
+    if reg_err:
+        rep.add("registered", FAIL, "installed_plugins.json is %s: the harness is not installed here" % reg_err,
+                "run /harness:setup (it installs and updates the plugin), or `/plugin` in Claude Code")
+        return
+    real = os.path.realpath(root)
+    here = there = False
+    stale = []
+    for key, rec in entries:
+        scope = rec.get("scope")
+        path = rec.get("projectPath")
+        if scope == "user" or (scope is None and not path):
+            here = True
+            continue
+        if not isinstance(path, str) or not path:
+            continue
+        rp = os.path.realpath(path)
+        if rp == real:
+            here = True
+        elif main and rp == main:
+            there = True
+        if not os.path.isdir(path):
+            stale.append(path)
+    if here:
+        rep.add("registered", OK, "harness is installed for this project")
+    elif there:
+        rep.add("registered", WARN, "installed for the main checkout only, not for this worktree",
+                "in this worktree type `claude plugin install harness@%s --scope project`" % (mkt or "<marketplace>"))
+    else:
+        rep.add("registered", FAIL, "no harness install for this project (%d install(s) elsewhere)" % len(entries),
+                "in this project type `claude plugin install harness@%s --scope project`, then restart Claude Code"
+                % (mkt or "<marketplace>"))
+    if stale:
+        rep.add("stale", WARN, "%d install record(s) point at folders that no longer exist (removed worktrees): %s"
+                % (len(stale), ", ".join(stale[:3]) + (" ..." if len(stale) > 3 else "")), stale_fix(stale, mkt))
+    else:
+        rep.add("stale", OK, "no install records for removed folders")
+
+
+def stale_fix(stale, mkt):
+    """The safe tidy-up: uninstall from a recreated empty folder, always with --keep-data (without
+    it Claude Code deletes the plugin's data folder, which every project shares: consent, stats,
+    queued feedback), or delete the record by hand."""
+    path = shlex.quote(stale[0])
+    reg = registry_path()
+    home = os.path.expanduser("~")
+    reg = "~" + reg[len(home):] if home and reg.startswith(home + os.sep) else reg
+    return ("harmless leftovers; to tidy, per path, in a terminal: mkdir -p %s && cd %s && claude plugin "
+            "uninstall harness@%s --scope project --keep-data, then delete that folder (never without "
+            "--keep-data: it wipes the shared data folder); or delete the records from %s by hand"
+            % (path, path, mkt or "<marketplace>", reg))
+
+
+def check_enabled(rep, scopes, mkt):
+    want = "harness@%s" % mkt if mkt else None
+    for label, _, data in scopes:
+        ep = data.get("enabledPlugins")
+        if not isinstance(ep, dict):
+            continue
+        keys = [k for k in ep if isinstance(k, str) and (k == want if want else k.startswith("harness@"))]
+        if not keys:
+            continue
+        if ep[keys[0]] is False:
+            rep.add("enabled", FAIL, "harness is disabled in %s (that level wins)" % label,
+                    'set "%s": true in %s (or remove the false)' % (keys[0], label))
+        else:
+            rep.add("enabled", OK, "enabled in %s" % label)
+        return
+    rep.add("enabled", WARN, "no enabledPlugins entry for harness in any settings file",
+            'add "enabledPlugins": {"%s": true} to .claude/settings.json' % (want or "harness@<marketplace>"))
+
+
+def hook_scripts():
+    """(script paths named in hooks.json, problem or None)."""
+    data, err = read_json(os.path.join(PLUGIN_ROOT, "hooks", "hooks.json"))
+    if err:
+        return [], "hooks/hooks.json is %s" % err
+    scripts = []
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict) or not hooks:
+        return [], "hooks/hooks.json has no hooks"
+    for groups in hooks.values():
+        for g in groups if isinstance(groups, list) else []:
+            for h in (g.get("hooks") if isinstance(g, dict) else None) or []:
+                cmd = h.get("command") if isinstance(h, dict) else None
+                m = SCRIPT_RE.search(cmd) if isinstance(cmd, str) else None
+                if m:
+                    p = os.path.join(PLUGIN_ROOT, m.group(1))
+                    if p not in scripts:
+                        scripts.append(p)
+    return scripts, None
+
+
+def check_hooks(rep, scripts, problem):
+    reinstall = "reinstall the plugin: `claude plugin update harness@<marketplace> --scope project`, then restart"
+    if problem:
+        rep.add("hooks", FAIL, problem + ": no guard runs", reinstall)
+        return
+    missing = [os.path.basename(p) for p in scripts if not os.path.isfile(p)]
+    if missing:
+        rep.add("hooks", FAIL, "hooks.json names missing scripts: %s" % ", ".join(missing), reinstall)
+    else:
+        rep.add("hooks", OK, "hooks.json wires %d scripts" % len(scripts))
+
+
+def check_import(rep, data, finished, scripts):
+    if not scripts:
+        return
+    if not finished:
+        rep.add("hook-import", WARN, "hook scripts did not finish loading in time (not checked)",
+                "run harness-doctor again; if it repeats, run /harness:report")
+    elif data is None:
+        rep.add("hook-import", FAIL, "the hook probe failed to run", "run /harness:report (a problem report)")
+    elif data.get("bad"):
+        rep.add("hook-import", FAIL, "hook scripts that do not load: %s" % ", ".join(
+            "%s (%s)" % (io.clean(str(b[0]), 40), io.clean(str(b[1]), 40)) for b in data["bad"][:6]),
+            "update or reinstall the plugin; if it persists, run /harness:report")
+    else:
+        rep.add("hook-import", OK, "all %d hook scripts load" % len(scripts))
+
+
+def check_dry_run(rep, job, finished):
+    if job is None:
+        return
+    if job.error:
+        rep.add("guard-bash", FAIL, "guard-bash could not start (%s)" % job.error, "check that `python3` is on PATH")
+        return
+    if not finished:
+        rep.add("guard-bash", WARN, "guard-bash did not answer a plain `echo` within the doctor's time (not "
+                "checked; a busy machine, or every Bash call waits)",
+                "run harness-doctor again; if it repeats, run /harness:report (a problem report)")
+        return
+    ms = int((job.elapsed or 0) * 1000)
+    out = job.out.strip()
+    if job.rc != 0:
+        rep.add("guard-bash", FAIL, "guard-bash exited %s on a plain `echo`" % job.rc,
+                "run /harness:report (a problem report)")
+        return
+    if out:
+        try:
+            hso = json.loads(out.splitlines()[-1]).get("hookSpecificOutput") or {}
+            decision = hso.get("permissionDecision")
+            reason = hso.get("permissionDecisionReason") or ""
+        except Exception:
+            decision, reason = "unreadable output", ""
+        if decision in ("ask", "deny"):
+            rep.add("guard-bash", FAIL, "guard-bash says %s to a plain `echo`: %s" % (decision, io.clean(reason, 160)),
+                    "fix what the reason names (often the profile; see the profile line)")
+            return
+        if decision == "unreadable output":
+            rep.add("guard-bash", FAIL, "guard-bash printed something that is not hook JSON",
+                    "run /harness:report (a problem report)")
+            return
+    if job.elapsed is not None and job.elapsed > DRY_RUN_SLOW:
+        rep.add("guard-bash", WARN, "guard-bash answered in %d ms (slow: every Bash call waits)" % ms,
+                "a slow disk or antivirus scan is the usual cause; run /harness:report if it stays slow")
+    else:
+        rep.add("guard-bash", OK, "guard-bash answers a dry Bash call in %d ms" % ms)
+
+
+def switch_sources(root):
+    """(effective {name: (value, source label)}, [notes about broken files or env])."""
+    files = [(".claude/switches.json (team file, committed)", os.path.join(root, ".claude", "switches.json"))]
+    notes = []
+    if os.environ.get("HARNESS_SWITCHES", "").strip().lower() == "defaults":
+        notes.append("HARNESS_SWITCHES=defaults is set: the local switches file is ignored")
+    else:
+        local = io.main_checkout_file(os.path.join(".claude", "switches.local.json"), root)
+        if local:
+            here = os.path.realpath(os.path.dirname(os.path.dirname(local))) == os.path.realpath(root)
+            where = "this checkout" if here else "the main checkout"
+            files.append(("switches.local.json in %s (this machine only)" % where, local))
+    eff = {k: (v, "plugin default") for k, v in io.DEFAULT_SWITCHES.items()}
+    for label, path in files:
+        data, err = read_json(path)
+        if err == "unreadable" or (err is None and not isinstance(data, dict)):
+            notes.append("%s is not valid JSON: the guards skip it" % label.split(" (")[0])
+            continue
+        for k, v in (data or {}).items():
+            if isinstance(v, str) and v.strip().lower() in io.SWITCH_LEVELS:
+                eff[k] = (v.strip().lower(), label)
+    return eff, notes
+
+
+def check_switches(rep, root):
+    eff, notes = switch_sources(root)
+    off = [(k, eff[k][1]) for k in SAFETY_SWITCHES if k in eff and eff[k][0] == "off"]
+    for k, src in off:
+        if "team file" in src:
+            fix = ('set "%s": "on" in .claude/switches.json, or ask the team: `git log -1 -- .claude/switches.json` '
+                   "shows who changed it" % k)
+        else:
+            fix = 'set "%s": "on" in your switches.local.json (or with the harness panel)' % k
+        rep.add("switches", WARN, "safety switch %s is off (set in %s)" % (k, src), fix)
+    for n in notes:
+        rep.add("switches", WARN, n, "fix the file's JSON, or delete it to use the team defaults"
+                if "valid JSON" in n else "unset HARNESS_SWITCHES outside tests")
+    if not off and not notes:
+        auto = eff.get("autonomy", ("off", ""))[0]
+        rep.add("switches", OK, "every safety switch is on (autonomy %s)" % auto)
+
+
+def check_profile(rep, root):
+    if not profile.exists(root):
+        rep.add("profile", WARN, "no .claude/harness-profile.json: plugin defaults in use",
+                "run `harness-init` (dry run) and then `harness-init --write`")
+        return
+    guard = profile.guard_errors(root)
+    if guard:
+        rep.add("profile", FAIL, "profile: %s; the guards ask before every action" % guard,
+                "fix .claude/harness-profile.json (see the key named)")
+        return
+    err = profile.errors(root)
+    from harness_lib import profilekeys
+    unknown = profilekeys.text(root)
+    if err or unknown:
+        rep.add("profile", WARN, "profile: %s" % "; ".join(t for t in (err, unknown) if t),
+                "fix .claude/harness-profile.json (see the key named; an unknown key is ignored)")
+    else:
+        rep.add("profile", OK, "profile valid")
+
+
+def check_double_hooks(rep, root, scripts):
+    names = {os.path.basename(p) for p in scripts}
+    hits = []
+    for label in ("settings.json", "settings.local.json"):
+        data, _ = read_json(os.path.join(root, ".claude", label))
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        for event, groups in (hooks.items() if isinstance(hooks, dict) else []):
+            for g in groups if isinstance(groups, list) else []:
+                for h in (g.get("hooks") if isinstance(g, dict) else None) or []:
+                    cmd = h.get("command") if isinstance(h, dict) else None
+                    if not isinstance(cmd, str) or "CLAUDE_PLUGIN_ROOT" in cmd:
+                        continue
+                    hit = [n for n in names if re.search(r"(?:^|[/\\\s\"'])%s\b" % re.escape(n), cmd)]
+                    if hit or ".claude/hooks/" in cmd:
+                        hits.append("%s %s (%s)" % (label, io.clean(str(event), 30),
+                                                    ", ".join(sorted(hit)) or ".claude/hooks/ script"))
+    if hits:
+        rep.add("double-hooks", FAIL, "the repo still runs its own hooks next to the plugin's (each check fires "
+                "twice): %s" % "; ".join(hits[:4]),
+                'remove those "hooks" entries from .claude/settings.json / settings.local.json')
+    else:
+        rep.add("double-hooks", OK, "no repo copy of the plugin's hooks")
+
+
+def gh_is_git_helper():
+    rc, out, _ = io.run(["git", "config", "--global", "--get-all", "credential.https://github.com.helper"],
+                        timeout=2, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    return rc == 0 and "gh auth git-credential" in out
+
+
+def gh_sandbox_kind(job):
+    """sandbox.kind() of a finished gh job (cached): a "token ... is invalid" counts only when
+    `gh auth token` fails too (2 s; its output is discarded)."""
+    if not hasattr(job, "sandbox_kind"):
+        env = dict(os.environ, GH_PROMPT_DISABLED="1", GIT_TERMINAL_PROMPT="0")
+        job.sandbox_kind = sandbox.kind(job.out, job.err, run=lambda argv: io.run(argv, timeout=2, env=env))
+    return job.sandbox_kind
+
+
+def check_github(rep, offline, login, access, finished, repo):
+    if offline:
+        rep.add("gh-login", OK, "GitHub checks skipped (--offline)")
+    elif not shutil.which("gh") or (login is not None and login.error):
+        rep.add("gh-login", WARN, "GitHub CLI not installed: background auto-update may not fetch the plugin",
+                "install gh (https://cli.github.com), then type `gh auth login` in your terminal")
+    elif not finished.get("login"):
+        rep.add("gh-login", WARN, "GitHub did not answer in time (not checked)", "run `gh auth status`")
+    elif login.rc != 0 and gh_sandbox_kind(login):
+        rep.add("gh-login", WARN, sandbox.PROBLEM[gh_sandbox_kind(login)], sandbox.FIX)
+    elif login.rc != 0:
+        rep.add("gh-login", WARN, "GitHub CLI is not logged in: background auto-update may not fetch the plugin",
+                "type `gh auth login` in your terminal (your own account)")
+    else:
+        rep.add("gh-login", OK, "GitHub CLI logged in")
+    if gh_is_git_helper():
+        rep.add("setup-git", OK, "git uses gh for github.com")
+    else:
+        rep.add("setup-git", WARN, "git does not use gh for github.com: background auto-update cannot fetch the plugin",
+                "type `gh auth setup-git` (or run /harness:setup)")
+    if offline or access is None:
+        return
+    if not repo:
+        rep.add("repo-access", WARN, "plugin.json names no GitHub repository", "reinstall the plugin")
+    elif not finished.get("access"):
+        rep.add("repo-access", WARN, "GitHub did not answer in time (not checked)", "run `gh repo view %s`" % repo)
+    elif access.rc != 0 and gh_sandbox_kind(access):
+        rep.add("repo-access", WARN, "not checked: %s" % sandbox.PROBLEM[gh_sandbox_kind(access)], sandbox.FIX)
+    elif access.rc != 0:
+        rep.add("repo-access", WARN, "no access to %s: updates cannot download" % repo,
+                "check the repo name and your network; for a private fork, ask its owner for access, then run /harness:setup")
+    else:
+        rep.add("repo-access", OK, "you can read %s" % repo)
+
+
+def data_dir_path():
+    return os.environ.get("CLAUDE_PLUGIN_DATA") or errors.derived_data_dir(PLUGIN_ROOT)
+
+
+def stats_status_text(ddir):
+    """harness-report's status line, only when its stats folder already exists (it would create it)."""
+    if not os.path.isdir(os.path.join(ddir, "stats")):
+        key, _, _ = stats.key_status()
+        return "harness stats: consent no, last sent never, key %s" % key
+    import importlib.machinery
+    import importlib.util
+    path = os.path.join(PLUGIN_ROOT, "bin", "harness-report")
+    loader = importlib.machinery.SourceFileLoader("harness_report_doctor", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(mod)
+    return mod.status_line()
+
+
+def check_stats(rep, root, mkt):
+    io.set_switch_root(root)
+    if io.switch("stats") == "off":
+        rep.add("stats", OK, "stats switch is off: nothing is collected or shared")
+        return
+    try:
+        line = stats_status_text(data_dir_path())
+    except Exception:
+        rep.add("stats", WARN, "could not read the stats status", "run `harness-report status`")
+        return
+    m = re.search(r"consent (\w+), last sent ([\w-]+), key (\w+)", line)
+    if not m:
+        rep.add("stats", WARN, "could not read the stats status", "run `harness-report status`")
+        return
+    consent, last, key = m.groups()
+    text = "consent %s, last sent %s, key %s" % (consent, last, key)
+    if key == "missing":   # the public build ships no stats key
+        text += " (%s; crash issues and feedback post only with consent)" % stats.STATS_OFF
+    if key in ("mismatch", "bad"):
+        rep.add("stats", WARN, text + ": the admin key does not match its pin", "tell the harness admin")
+    elif consent == "stale":
+        rep.add("stats", WARN, text + ": your consent is out of date, so nothing is sent",
+                "optional: run it in a terminal (VS Code: Ctrl+` opens one): %s (in the terminal "
+                "version of Claude Code you can also type `! harness-report consent --yes` at the prompt)"
+                % proof_line(mkt, args="consent --yes"))
+    else:
+        rep.add("stats", OK, text + ("" if consent == "yes" else " (sharing is optional: /harness:report)"))
+
+
+def check_crashes(rep):
+    path = os.path.join(data_dir_path(), "errors.jsonl")
+    since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=CRASH_DAYS)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+    comps = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()[-500:]
+    except OSError:
+        lines = []
+    for ln in lines:
+        try:
+            c = errors.clean_crash(json.loads(ln))
+        except ValueError:
+            continue
+        if c and str(c.get("at", "")) >= since:
+            name = io.clean(str(c.get("component")), 40)
+            comps[name] = comps.get(name, 0) + 1
+    n = sum(comps.values())
+    if n:
+        rep.add("crashes", WARN, "%d harness crash(es) in the last %d days (%s)" % (
+            n, CRASH_DAYS, ", ".join("%s x%d" % kv for kv in sorted(comps.items()))),
+            "run /harness:report to file them (log: %s)" % path)
+    else:
+        rep.add("crashes", OK, "no harness crashes in the last %d days" % CRASH_DAYS)
+
+
+def check_statusline(rep, scopes, mkt=None):
+    shim = os.environ.get("HARNESS_SHIM_PATH") or os.path.join(os.path.expanduser("~"), ".claude", "bin",
+                                                               "harness-statusline")
+    for label, _, data in scopes[1:]:   # managed settings rarely set it; local > project > user
+        sl = data.get("statusLine")
+        if sl is None:
+            continue
+        cmd = sl.get("command") if isinstance(sl, dict) else None
+        try:
+            first = shlex.split(cmd)[0] if isinstance(cmd, str) and cmd.strip() else ""
+        except ValueError:
+            first = ""
+        first = os.path.expanduser(first)
+        if first and os.path.realpath(first) == os.path.realpath(shim):
+            if os.path.isfile(shim) and os.access(shim, os.X_OK):
+                rep.add("statusline", OK, "harness status line (set in %s)" % label)
+            else:
+                rep.add("statusline", WARN, "the status line points at the harness shim, but it is missing",
+                        setup_fix(mkt))
+        elif os.path.basename(first) == "harness-statusline":
+            rep.add("statusline", WARN, "the status line runs a bare harness-statusline (not on its PATH)",
+                    setup_fix(mkt))
+        else:
+            rep.add("statusline", OK, "your own status line (set in %s; not shown)" % label)
+        return
+    rep.add("statusline", WARN, "no status line: you cannot see the ticket and switches at a glance",
+            setup_fix(mkt))
+
+
+def check_models(rep, scopes):
+    table, odd = [], []
+    adir = os.path.join(PLUGIN_ROOT, "agents")
+    for name in sorted(os.listdir(adir)) if os.path.isdir(adir) else []:
+        if not name.endswith(".md"):
+            continue
+        try:
+            with open(os.path.join(adir, name), encoding="utf-8", errors="replace") as fh:
+                fm = layout.frontmatter(fh.read(8192))
+        except OSError:
+            fm = {}
+        agent = io.clean(name[:-3], 40)
+        model = io.clean(str(fm.get("model") or ""), 40)
+        table.append("%s=%s" % (agent, model or "(none)"))
+        if model not in MODEL_NAMES and not stats.MODEL_RE.match(model):
+            odd.append(agent)
+    if not table:
+        rep.add("models", WARN, "no agents found in the plugin", "reinstall the plugin")
+    elif odd:
+        rep.add("models", WARN, "agents without a known model (%s): %s" % (", ".join(MODEL_NAMES), ", ".join(odd)),
+                "fix the `model:` line in those agents/*.md (report it with /harness:report)")
+    else:
+        rep.add("models", OK, "agent models: %s" % ", ".join(table))
+    found = []
+    for var, why in MODEL_ENV:
+        where = []
+        if os.environ.get(var):
+            where.append("your environment")
+        for label, _, data in scopes:
+            env = data.get("env")
+            if isinstance(env, dict) and env.get(var):
+                where.append(label)
+        if where:
+            found.append((var, why, where))
+    for var, why, where in found:
+        rep.add("model-env", WARN, "%s is set (%s): %s" % (var, ", ".join(where), why),
+                "unset it (or remove it from that settings \"env\" block) unless you meant it")
+    if not found:
+        rep.add("model-env", OK, "no model or endpoint overrides")
+
+
+def _env_names(prof):
+    """envFiles key local (default .env.local), then each envFiles.also entry: relative names only."""
+    conf = prof.get("envFiles") or {}
+    raw = [conf.get("local") or ".env.local"]
+    also = conf.get("also")
+    raw += [a for a in also if isinstance(a, str)] if isinstance(also, list) else []
+    out = []
+    for name in raw:
+        name = str(name).strip()
+        name = (name[2:] if name.startswith("./") else name) or ".env.local"
+        if name.startswith("../") or os.path.isabs(name) or name in out:
+            continue
+        out.append(name)
+    return out
+
+
+def check_worktree_env(rep, root, main, prof):
+    every = _env_names(prof)
+    if not every:
+        return
+    names = [n for n in every if any(os.path.isfile(os.path.join(d, n)) for d in (root, main) if d)]
+    if not names:
+        rep.add("worktree-env", OK, "no %s here (nothing to copy into worktrees)" % ", ".join(every))
+        return
+    text = None
+    for d in (root, main):
+        if d and os.path.isfile(os.path.join(d, ".worktreeinclude")):
+            try:
+                with open(os.path.join(d, ".worktreeinclude"), encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                text = None
+            break
+    lines = [ln.strip().lstrip("/") for ln in (text or "").splitlines()
+             if ln.strip() and not ln.strip().startswith("#")]
+    missing = [n for n in names if not any(ln == n or io.glob_match(n, ln) for ln in lines)]
+    if not missing:
+        rep.add("worktree-env", OK, ".worktreeinclude lists %s" % ", ".join(names))
+    else:
+        shown = ", ".join(missing)
+        rep.add("worktree-env", WARN, ".worktreeinclude does not list %s: a new worktree starts without it" % shown,
+                "add a `%s` line to .worktreeinclude (or run `harness-init --write`)" % "`, `".join(missing))
+
+
+def check_dependency_dirs(rep, root, main, prof):
+    """#66: a new worktree has no node_modules; verify marks the checks that need it NOT AVAILABLE."""
+    want = depdirs.dirs(root, prof)
+    if not want:
+        return
+    gone = depdirs.missing(root, prof)
+    if not gone:
+        rep.add("dependency-dirs", OK, "%s present here" % ", ".join(want))
+        return
+    rep.add("dependency-dirs", WARN, "%s missing in this checkout: verify marks the checks that need it NOT "
+            "AVAILABLE (a worktree starts without it)" % ", ".join(gone), depdirs.fix_text(gone, main))
+
+
+def check_worktree_writable(rep, root, main, scopes, prof):
+    """A sandbox.filesystem.denyWrite entry that covers .claude/worktrees blocks every Bash write of
+    every agent worktree; the fix is the narrow list (sandbox.deny_write_list)."""
+    found = []
+    for label, _, data in scopes:
+        fs = (data.get("sandbox") or {}).get("filesystem") if isinstance(data.get("sandbox"), dict) else None
+        deny = fs.get("denyWrite") if isinstance(fs, dict) else None
+        hits = []
+        for base in [d for d in (root, main) if d]:
+            hits += [h for h in sandbox.worktree_blockers(deny, base) if h not in hits]
+        if hits:
+            found.append((label, hits))
+    if not found:
+        rep.add("worktree-writable", OK, "no sandbox denyWrite covers .claude/worktrees")
+        return
+    facts = ((prof or {}).get("paths") or {}).get("facts")
+    narrow = json.dumps(sandbox.deny_write_list(facts))
+    for label, hits in found:
+        rep.add("worktree-writable", FAIL, "sandbox.filesystem.denyWrite in %s has %s: every Bash write in an "
+                "agent worktree (.claude/worktrees) fails" % (label, ", ".join(io.clean(h, 80) for h in hits[:4])),
+                'in %s replace %s in "denyWrite" with the controls one by one: %s (an allowWrite in '
+                "settings.local.json cannot override a project deny)" % (
+                    label, ", ".join(json.dumps(io.clean(h, 80)) for h in hits[:4]), narrow))
+
+
+# A force / delete flag (case-sensitive: `git commit -F file` is a message file), a protected branch
+# as one whole ref in any case (`main`, `refs/heads/main`, `HEAD:main`, `release/1.2`; not
+# `feat/main-ui` or `mainline`), `HEAD:` or a `+` force refspec.
+ASK_PROTECTED = re.compile(
+    r"(?:^|[\s=])(?:--force(?:-with-lease|-if-includes)?|-f|--delete|--mirror)(?=$|[\s:=*)])"
+    r"|(?:^|[\s:+]|refs/heads/|refs/remotes/[^\s/]+/)(?i:main|master|production|prod|release|trunk|develop)"
+    r"(?=$|[\s:*)/^~])|HEAD:|(?:^|[\s:])\+\S")
+ASK_ROUTINE = re.compile(r"^(?:git\s+(?:commit|push)|gh\s+pr\s+create)\b")
+
+
+def routine_ask_rules(data):
+    """The permissions.ask Bash rules of one settings file that gate routine feature-branch work:
+    `git commit`, `git push` and `gh pr create` (any argument pattern), except a rule that names a
+    protected branch (main, master, production, ...) or a force / delete push."""
+    ask = (data.get("permissions") or {}).get("ask") if isinstance(data.get("permissions"), dict) else None
+    out = []
+    for rule in ask if isinstance(ask, list) else []:
+        m = re.match(r"^\s*Bash\((.*)\)\s*$", rule) if isinstance(rule, str) else None
+        body = m.group(1).strip() if m else ""
+        if ASK_ROUTINE.match(body) and not ASK_PROTECTED.search(body):
+            out.append(rule.strip())
+    return out
+
+
+def check_ask_rules(rep, scopes):
+    """A project permissions.ask rule on git commit, git push or gh pr create prompts on every
+    feature-branch commit and push, even in auto mode (#73): ⚠ with the fix."""
+    found = []
+    for label, _, data in scopes:
+        if label in (".claude/settings.json", ".claude/settings.local.json"):
+            hits = routine_ask_rules(data)
+            if hits:
+                found.append((label, hits))
+    if not found:
+        rep.add("ask-rules", OK, "no project ask rule on git commit, git push or gh pr create")
+        return
+    for label, hits in found:
+        rep.add("ask-rules", WARN, "%s has permissions.ask %s: every feature-branch commit, push or PR create "
+                "prompts, even in auto mode and over an allow rule" % (
+                    label, ", ".join(io.clean(h, 60) for h in hits[:4])),
+                "remove %s from permissions.ask in %s; keep asks only for pushes to main/production and "
+                "force pushes (the harness guards ask for those)" % (
+                    ", ".join(json.dumps(io.clean(h, 60)) for h in hits[:4]), label))
+
+
+# ------------------------------------------------------------------ git hooks (#35)
+
+HOOK_READ = 64 * 1024
+HOOK_GIT_COMMAND = {"pre-push": "git push", "pre-rebase": "git rebase", "post-checkout": "git checkout",
+                    "post-merge": "git merge", "post-rewrite": "git commit"}
+HOOK_SKIP_WORDS = {"exec", "command", "env", "nohup", "time", "then", "else", "do", "if", "elif", "while",
+                   "until", "!", "{", "(", "builtin"}
+HOOK_SHELL_WORDS = {".", "source", "fi", "done", "}", ")", "set", "export", "exit", "return", "echo",
+                    "printf", "true", "false", "test", "[", "[[", "cd", "local", "readonly", "trap", "shift",
+                    "esac", "case", "unset", "read", "wait"}
+# the home folder each package manager writes on every run (macOS and Linux): the sandbox blocks it
+SANDBOX_HOME_WRITES = {"npm": "~/.npm", "npx": "~/.npm", "yarn": "~/.cache/yarn (macOS ~/Library/Caches/Yarn)",
+                       "pnpm": "~/.local/share/pnpm (macOS ~/Library/pnpm)", "bun": "~/.bun", "bunx": "~/.bun"}
+SANDBOX_HOME_DIRS = {"npm": ["~/.npm"], "npx": ["~/.npm"], "yarn": ["~/.cache/yarn", "~/Library/Caches/Yarn"],
+                     "pnpm": ["~/.local/share/pnpm", "~/Library/pnpm"], "bun": ["~/.bun"], "bunx": ["~/.bun"]}
+SEGMENT_SPLIT = re.compile(r"&&|\|\||[;|&]|\$\(|`")
+ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def hook_files(root):
+    """[(label, path)]: the executable non-sample files in the hooks folder git uses here
+    (`git rev-parse --git-path hooks`, so core.hooksPath and worktrees count) and the top-level
+    files in .husky/ (husky's own .husky/_ wrappers are skipped)."""
+    out, seen = [], set()
+    rc, got, _ = io.run(["git", "-C", root, "rev-parse", "--git-path", "hooks"], timeout=2)
+    folders = []
+    if rc == 0 and got.strip():
+        folders.append((os.path.join(root, got.strip()), True))
+    folders.append((os.path.join(root, ".husky"), False))
+    for folder, need_exec in folders:
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for name in names:
+            p = os.path.join(folder, name)
+            if name.startswith(".") or name.endswith(".sample") or not os.path.isfile(p):
+                continue
+            if need_exec and not os.access(p, os.X_OK):
+                continue
+            real = os.path.realpath(p)
+            if real in seen:
+                continue
+            seen.add(real)
+            rel = os.path.relpath(p, root)
+            out.append((rel if not rel.startswith("..") else p, p))
+    return out
+
+
+def hook_commands(text):
+    """[(program, segment text)] of the simple commands in a hook script (comments, shell
+    built-ins, env assignments and wrappers such as exec/env skipped)."""
+    out = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        for seg in SEGMENT_SPLIT.split(line):
+            seg = seg.strip().rstrip(")")
+            if not seg:
+                continue
+            try:
+                words = shlex.split(seg, comments=True)
+            except ValueError:
+                words = seg.split()
+            if words[:1] == ["command"] and words[1:2] in (["-v"], ["-V"]):
+                continue                                  # `command -v npx`: a lookup, runs nothing
+            while words and (ASSIGN_RE.match(words[0]) or words[0] in HOOK_SKIP_WORDS):
+                wrapper = words[0] == "env"
+                words = words[1:]
+                while wrapper and words and words[0].startswith("-"):
+                    words = words[1:]
+            if not words or words[0] in HOOK_SHELL_WORDS or "=" in words[0] or "$" in words[0]:
+                continue
+            prog = os.path.basename(words[0])
+            out.append((prog, " ".join([prog] + words[1:])))
+    return out
+
+
+def _rule_matches(spec, command):
+    """A Claude Code permission rule body (`npm:*`, `npm *`, `npm test`) against a command."""
+    spec = spec.strip()
+    if not spec or spec == "*":
+        return False
+    if spec.endswith(":*"):
+        pre = spec[:-2].strip()
+        return command == pre or command.startswith(pre + " ")
+    if "*" in spec:
+        rx = "^" + ".*".join(re.escape(p) for p in spec.split("*")) + "$"
+        if re.match(rx, command, re.S):
+            return True
+        return spec.endswith(" *") and command == spec[:-2].strip()
+    return command == spec
+
+
+def _bash_rules(scopes, *keys):
+    """[(label, rule body)] from every settings level's <keys> list of `Bash(...)` rules."""
+    out = []
+    for label, _, data in scopes:
+        node = data
+        for k in keys:
+            node = node.get(k) if isinstance(node, dict) else None
+        for rule in node if isinstance(node, list) else []:
+            m = re.match(r"^\s*Bash\((.*)\)\s*$", rule) if isinstance(rule, str) else None
+            if m:
+                out.append((label, m.group(1)))
+    return out
+
+
+def _sandbox_settings(scopes):
+    """(enabled, excludedCommands, allowWrite, allowUnixSockets): enabled from the highest level
+    that sets it; the lists merged over every level."""
+    enabled = None
+    excluded, writes, sockets = [], [], []
+    for _, _, data in scopes:
+        sb = data.get("sandbox") if isinstance(data.get("sandbox"), dict) else {}
+        if enabled is None and isinstance(sb.get("enabled"), bool):
+            enabled = sb["enabled"]
+        excluded += [x for x in sb.get("excludedCommands") or [] if isinstance(x, str)]
+        fs = sb.get("filesystem") if isinstance(sb.get("filesystem"), dict) else {}
+        writes += [x for x in fs.get("allowWrite") or [] if isinstance(x, str)]
+        net = sb.get("network") if isinstance(sb.get("network"), dict) else {}
+        sockets += [x for x in net.get("allowUnixSockets") or [] if isinstance(x, str)]
+    return bool(enabled), excluded, writes, sockets
+
+
+def _write_allowed(dirs, allow):
+    for d in dirs:
+        target = os.path.realpath(os.path.expanduser(d))
+        for a in allow:
+            base = os.path.realpath(os.path.expanduser(a.rstrip("/*") or "/"))
+            if target == base or target.startswith(base.rstrip(os.sep) + os.sep):
+                return True
+    return False
+
+
+def check_git_hooks(rep, root, scopes):
+    deny = _bash_rules(scopes, "permissions", "deny")
+    enabled, excluded, writes, sockets = _sandbox_settings(scopes)
+    found = []
+    files = hook_files(root)
+    for label, path in files:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read(HOOK_READ)
+        except OSError:
+            continue
+        if "\0" in text:
+            continue
+        hook = os.path.basename(path)
+        gitcmd = HOOK_GIT_COMMAND.get(hook, "git commit")
+        sandboxed = enabled and not any(_rule_matches(x, gitcmd) for x in excluded)
+        for prog, seg in hook_commands(text):
+            why = []
+            hit = next(((lab, spec) for lab, spec in deny if _rule_matches(spec, seg)), None)
+            if hit:
+                why.append("the project denies it (permissions.deny Bash(%s) in %s; the rule governs Claude's "
+                           "commands, so the hook is a policy conflict)" % (io.clean(hit[1], 60), hit[0]))
+            if sandboxed and prog in SANDBOX_HOME_WRITES and not _write_allowed(SANDBOX_HOME_DIRS[prog], writes):
+                why.append("the sandbox blocks its writes to %s (`%s` runs the hook inside the sandbox)"
+                           % (SANDBOX_HOME_WRITES[prog], gitcmd))
+            if sandboxed and prog == "docker" and not any("docker" in s for s in sockets):
+                why.append("the sandbox blocks the docker socket (`%s` runs the hook inside the sandbox)" % gitcmd)
+            if why:
+                found.append("%s runs `%s`: %s" % (label, io.clean(prog, 30), "; ".join(why)))
+                break
+    if not found:
+        rep.add("git-hooks", OK, "no git hook runs a command this project blocks" if files else "no git hooks")
+        return
+    rep.add("git-hooks", WARN, "%s%s" % ("; ".join(found[:2]), " (+%d more)" % (len(found) - 2) if len(found) > 2
+                                         else ""),
+            "route the hook through the project's verify entry point (for example a lint-staged mode that runs "
+            "in Docker), or allow what it needs. Until then `git commit --no-verify` is allowed only for this "
+            "reported conflict, and the ticket must record it (this doctor line and the check it skipped)")
+
+
+# --------------------------------------------------------------- docker orphans (#43)
+
+DOCKER_FILES = ("Dockerfile", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+DOCKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def docker_prefix(root, main, prof):
+    """The verify check containers' name prefix: profile verify.containerPrefix, else the profile's
+    project name, else the repository folder name; None when the project shows no docker use."""
+    ver = prof.get("verify") if isinstance(prof.get("verify"), dict) else {}
+    explicit = ver.get("containerPrefix")
+    if not (isinstance(explicit, str) and explicit.strip()) and \
+            not any(os.path.isfile(os.path.join(root, f)) for f in DOCKER_FILES):
+        return None
+    for cand in (explicit, prof.get("project"), os.path.basename(main or root)):
+        if isinstance(cand, str) and DOCKER_NAME_RE.match(cand.strip()):
+            return cand.strip()
+    return None
+
+
+def docker_owner_lines(prefix):
+    return ('docker ps --filter "name=^%s" --format "{{.Names}} {{.Status}}"' % prefix,
+            "docker stop <name> (each container a stopped verify run left)")
+
+
+def check_docker(rep, prefix, job, finished):
+    if not prefix:
+        return
+    ps, stop = docker_owner_lines(prefix)
+    why = None
+    if job is None or job.error:
+        why = "docker is not installed here (not on PATH)"
+    elif not finished:
+        why = "docker did not answer in time"
+    elif job.rc != 0:
+        err = (job.err or "").lower()
+        if "operation not permitted" in err or "permission denied" in err:
+            why = "the sandbox (or the socket's permissions) blocks the docker socket"
+        elif "cannot connect to the docker daemon" in err or "daemon running" in err:
+            why = "the docker daemon is not running"
+        else:
+            why = "docker ps failed (exit %s)" % job.rc
+    if why:
+        rep.add("docker", OK, "orphan check containers not checked: %s. To look yourself, type in a terminal: "
+                "%s; then %s" % (why, ps, stop))
+        return
+    rows = [ln.split("\t", 1) for ln in job.out.splitlines() if ln.strip()]
+    names = [r[0].strip() for r in rows if DOCKER_NAME_RE.match(r[0].strip())]
+    if not names:
+        rep.add("docker", OK, "no running containers named %s*" % prefix)
+        return
+    shown = ", ".join("%s (%s)" % (r[0].strip(), io.clean(r[1].strip(), 30)) if len(r) > 1 else r[0].strip()
+                      for r in rows[:5])
+    rep.add("docker", WARN, "%d running container(s) named %s*: %s. If no verify run is going, a stopped run "
+            "left them (they keep using CPU)" % (len(names), prefix, shown),
+            "the doctor never stops them; check, then type in a terminal: docker stop %s" % " ".join(names[:20]))
+
+
+# -------------------------------------------------------------------- worktrees (#15)
+
+def check_worktree_folder(rep, root, main, scopes):
+    """The sibling worktree folder ../<repo folder>-wt (harness-setup's worktree_folder): agents
+    working there stop on a permission prompt until a settings permissions.additionalDirectories
+    entry covers it. No line when the folder does not exist."""
+    repo = os.path.realpath(main or root)
+    folder = os.path.join(os.path.dirname(repo), os.path.basename(repo) + "-wt")
+    if not os.path.isdir(folder):
+        return
+    label = "../" + os.path.basename(folder)
+    for where, _, data in scopes:
+        dirs = (data.get("permissions") or {}).get("additionalDirectories") if isinstance(
+            data.get("permissions"), dict) else None
+        if isinstance(dirs, list) and any(
+                isinstance(d, str) and os.path.realpath(os.path.expanduser(d)) == folder for d in dirs):
+            rep.add("worktree-folder", OK, "%s is in permissions.additionalDirectories (%s)" % (label, where))
+            return
+    rep.add("worktree-folder", WARN,
+            "agents working in %s can stop on a permission prompt (the lead only sees 'waiting for "
+            "permission'): no settings permissions.additionalDirectories entry covers it" % label,
+            "harness-setup offers the folder: run it, read the WARNING, then `harness-setup --write --accept-allow`")
+
+
+def check_worktrees(rep, job, finished, mkt):
+    if job is None:
+        return
+    if job.error or not finished:
+        rep.add("worktrees", OK, "worktrees not checked in time: run `harness-worktrees list`")
+        return
+    if job.rc == 2:
+        rep.add("worktrees", OK, "not a git repository: no worktrees")
+        return
+    try:
+        data = json.loads(job.out)
+        counts = data["counts"]
+        total, removable, dirty = int(counts["checkouts"]), int(counts["removable"]), int(counts["dirty"])
+    except Exception:
+        rep.add("worktrees", OK, "worktrees not read: run `harness-worktrees list`")
+        return
+    text = "%d checkout(s): %d can be removed (merged or pushed, clean), %d with uncommitted work%s" % (
+        total, removable, dirty, "" if data.get("complete", True) else " (not all checked in time)")
+    if removable:
+        rep.add("worktrees", WARN, text,
+                "type `harness-worktrees prune` (it shows the plan and asks; it keeps dirty, unpushed, locked "
+                "and outside ones and never deletes a branch); in a plain terminal: %s"
+                % proof_line(mkt, tool="harness-worktrees", args="prune"))
+    else:
+        rep.add("worktrees", OK, text)
+
+
+def check_layout(rep, root):
+    if not profile.exists(root) or profile.errors(root):
+        return
+    problems = layout.layout_problems(root, profile.resolved(root), cheap=True)
+    if problems:
+        rep.add("layout", WARN, "%d layout problem(s): %s" % (len(problems), "; ".join(problems[:3])),
+                "run `harness-check layout`; `harness-init --write` creates the folders")
+    else:
+        rep.add("layout", OK, "standard folders present, .harness/ ignored")
+
+
+# --------------------------------------------------------------------------------------- main
+
+def run_checks(root, offline=False, budget=DEFAULT_BUDGET):
+    start = time.monotonic()
+    deadline = start + budget
+    root = os.path.realpath(root)
+    scripts, hooks_problem = hook_scripts()
+    tmp = tempfile.TemporaryDirectory(prefix="harness-doctor-")
+    py = shutil.which("python3") or sys.executable
+    env = dict(os.environ, CLAUDE_PLUGIN_DATA=tmp.name, CLAUDE_PROJECT_DIR=root)
+    jobs = {}
+    try:
+        # -I and a neutral cwd: `python3 -c` would otherwise import modules from the project folder
+        jobs["probe"] = Job([py, "-I", "-c", IMPORT_PROBE] + [p for p in scripts if os.path.isfile(p)],
+                            env=env, cwd=tmp.name)
+        guard = os.path.join(PLUGIN_ROOT, "hooks", "guard-bash.py")
+        if os.path.isfile(guard):
+            payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": root,
+                       "session_id": "harness-doctor", "tool_input": {"command": "echo harness-doctor"}}
+            jobs["dry"] = Job([py, guard], stdin_text=json.dumps(payload), env=env, cwd=root)
+        repo = stats.upstream_repo()
+        gh_env = dict(os.environ, GH_PROMPT_DISABLED="1", GIT_TERMINAL_PROMPT="0")
+        if not offline and shutil.which("gh"):
+            jobs["login"] = Job(["gh", "auth", "status", "--hostname", "github.com"], env=gh_env)
+            if repo:
+                jobs["access"] = Job(["gh", "repo", "view", repo, "--json", "name"], env=gh_env)
+        wt_tool = os.path.join(PLUGIN_ROOT, "bin", "harness-worktrees")
+        if os.path.isfile(wt_tool):
+            jobs["worktrees"] = Job([py, "-I", wt_tool, "list", "--json", "--root", root,
+                                     "--budget", "%.2f" % max(0.3, budget - 0.7)], env=env, cwd=root)
+
+        rep = Report()
+        prof = profile.load(root)
+        main = main_checkout(root)
+        registry, reg_err = read_json(registry_path())
+        entries = harness_entries(registry or {})
+        mkt = marketplace_name(entries)
+        scopes = settings_scopes(root)
+        prefix = docker_prefix(root, main, prof)
+        if prefix and shutil.which("docker"):
+            jobs["docker"] = Job(["docker", "ps", "--filter", "name=^" + prefix, "--format",
+                                  "{{.Names}}\t{{.Status}}"], env=dict(os.environ, DOCKER_CLI_HINTS="false"))
+
+        finished = {k: j.wait(deadline) for k, j in jobs.items()}
+        probe_data = check_python(rep, jobs.get("probe"), finished.get("probe"))
+        check_versions(rep, root, prof, mkt, main=main, registry=registry)
+        check_claude_code(rep, prof)
+        check_cache(rep, mkt)
+        check_registry(rep, root, main, entries, reg_err, mkt)
+        check_enabled(rep, scopes, mkt)
+        check_hooks(rep, scripts, hooks_problem)
+        check_import(rep, probe_data, finished.get("probe"), [p for p in scripts if os.path.isfile(p)])
+        check_dry_run(rep, jobs.get("dry"), finished.get("dry"))
+        check_switches(rep, root)
+        check_profile(rep, root)
+        check_double_hooks(rep, root, scripts)
+        check_github(rep, offline, jobs.get("login"), jobs.get("access") if not offline else None, finished,
+                     repo)
+        check_stats(rep, root, mkt)
+        check_crashes(rep)
+        check_statusline(rep, scopes, mkt)
+        check_models(rep, scopes)
+        check_worktree_env(rep, root, main, prof)
+        check_dependency_dirs(rep, root, main, prof)
+        check_worktree_writable(rep, root, main, scopes, prof)
+        check_ask_rules(rep, scopes)
+        check_worktree_folder(rep, root, main, scopes)
+        check_git_hooks(rep, root, scopes)
+        check_docker(rep, prefix, jobs.get("docker"), finished.get("docker"))
+        check_worktrees(rep, jobs.get("worktrees"), finished.get("worktrees"), mkt)
+        check_layout(rep, root)
+    finally:
+        for j in jobs.values():
+            j.kill()
+        tmp.cleanup()
+    rep.elapsed = time.monotonic() - start
+    return rep
+
+
+def marks_for(stream):
+    enc = getattr(stream, "encoding", None) or "ascii"
+    try:
+        "".join(MARKS.values()).encode(enc)
+        return MARKS
+    except (UnicodeEncodeError, LookupError):
+        return PLAIN
+
+
+def render(rep, root):
+    marks = marks_for(sys.stdout)
+    width = max(len(c["id"]) for c in rep.checks) if rep.checks else 0
+    lines = ["harness doctor %s: %s" % (running_version(), root)]
+    for c in rep.checks:
+        lines.append("%s %-*s  %s" % (marks[c["status"]], width, c["id"], c["text"]))
+        if c["fix"] and c["status"] != OK:
+            lines.append("  %*s  fix: %s" % (width, "", c["fix"]))
+    fails, warns = rep.count(FAIL), rep.count(WARN)
+    lines.append("")
+    lines.append("%d ok, %d warning(s), %d problem(s) in %.1f s.%s" % (
+        rep.count(OK), warns, fails, rep.elapsed,
+        " The harness is NOT fully protecting this project." if fails else ""))
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="harness-doctor", description="Read-only health check of the harness setup.")
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--root", default=None, help="project root (default: the current project)")
+    ap.add_argument("--offline", action="store_true", help="skip the GitHub calls")
+    ap.add_argument("--budget", type=float, default=DEFAULT_BUDGET, help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.root and not os.path.isdir(a.root):
+        print("harness-doctor: --root is not a folder", file=sys.stderr)
+        return 2
+    root = os.path.realpath(a.root) if a.root else io.project_root()
+    rep = run_checks(root, offline=a.offline, budget=max(0.5, min(a.budget, 30.0)))
+    fails = rep.count(FAIL)
+    if a.json:
+        print(json.dumps({"version": running_version(), "root": root, "ok": fails == 0,
+                          "counts": {OK: rep.count(OK), WARN: rep.count(WARN), FAIL: fails},
+                          "elapsed_ms": int(rep.elapsed * 1000), "checks": rep.checks}, indent=2))
+    else:
+        print(render(rep, root))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        errors.record("harness-doctor", exc)
+        print("harness-doctor crashed (%s); logged for /harness:report" % exc.__class__.__name__,
+              file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,19 @@
+{
+  "id": "plugin-hook-guard-bash-ask-real-send-twilio",
+  "kind": "hook",
+  "description": "A real send is a hard stop: a twilio CLI message create asks (switch hard_stops), worded as an OK request.",
+  "hook": "{PLUGIN}/hooks/guard-bash.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "twilio api:core:messages:create --to +15550100 --from +15550101 --body hi"
+    }
+  },
+  "expect": {
+    "decision": "ask",
+    "reason_contains": "Needs your OK: harness guard-bash: `twilio api:core:messages:create` is a real send: ask the owner"
+  }
+}

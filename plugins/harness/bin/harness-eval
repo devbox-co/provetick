@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""
+harness-eval: deterministic runner for harness eval cases (JSON files, one case each).
+
+Ported from an earlier in-repo eval-harness.py. Python 3.9 stdlib only. No network.
+The only file it writes in the real repository is a results file, and only with --label. Every
+hook, command and ticket-state case runs in its own throwaway fixture under $TMPDIR (a fresh
+`git init` repo), removed afterwards unless --keep.
+
+USAGE
+  harness-eval [--plugin-cases] [--filter SUBSTR] [--kind KIND] [--label NAME] [--jobs N]
+               [--json] [--quiet] [--keep] [--timeout SEC]
+               [--root DIR] [--cases DIR] [--results DIR] [--ticket-state PATH]
+  harness-eval compare <resultA.md> <resultB.md>
+
+CASES     the project's cases: profile paths.evals (default docs/evals/cases) under the project
+          root, or --cases DIR. --plugin-cases adds the plugin's own cases (generic hook,
+          ticket-state and tool behaviour; dev/evals/cases in the plugin's source repo only). Results go to <cases>/../results (never the plugin).
+KINDS (field "kind" of a case)
+  hook          run a hook with stdin JSON in a fixture; compare the decision
+                (deny | ask | allow | block | none), optional reason_contains, stdout_contains,
+                output_contains, never_contains. "hook" is "{PLUGIN}/hooks/x.py" (the plugin's
+                hook, run in place) or a repo path such as ".claude/hooks/x.py" (copied in).
+  command       {"cmd": [...], "cwd": "repo"|"fixture", "fixture": {...}, "stdin": "...", "env": {},
+                 "expect": {"exit", "stdout_contains", "stdout_not_contains", "stderr_contains",
+                            "stderr_not_contains", "output_contains", "never_contains"}}
+  docs          same as command.
+  structure     read-only check on the REAL repo (plugin cases: on the plugin folder):
+                {"check": "file_exists"|"file_absent"|"max_bytes"|"contains"|"not_contains"|
+                "frontmatter_keys"|"glob_count_min", "path" (str or list) | "glob",
+                "value"/"pattern"/"keys"/"min"}.
+  ticket-state  {"steps": [{"args": [...], "env": {}, "expect_exit": 0 | [1, 2], "stdout_contains": [],
+                 "output_contains": [], "capture": {"name": "TID", "regex": "(T-\\d+)"},
+                 "file_exists": [], "file_absent": [], "file_contains": {"path": [..]},
+                 "file_not_contains": {"path": [..]}}]}
+                run with the plugin's bin/ticket-state (or --ticket-state) in one fixture,
+                CLAUDE_PROJECT_DIR=<fixture>.
+  manual        {"checklist": [...], "source": "E-01"} -> reported as SKIP (manual).
+
+FIXTURE  {"files": {rel: content}, "after_files": {rel: content}, "untracked": {rel: content},
+          "setup": [[argv], ...]}. `files` go into the base commit (refs/remotes/origin/main points
+          at it); `after_files` are committed on top ("change"); `untracked` are written last.
+          Project cases get a copy of the repo's .claude/ and scripts/tools/; plugin cases start
+          clean (a case that needs a profile writes its own .claude/harness-profile.json).
+PLACEHOLDERS  {ROOT} fixture (or repo when there is none), {REPO} real repo, {PLUGIN} plugin
+          root, {PY} this python, {CANARY}, {FAKE_SECRET}, plus any ticket-state capture name.
+REQUIRES  a case may list "requires": [repo paths]; a hook, a ticket-state case, and any cmd token
+          naming scripts/..., .claude/... or {PLUGIN}/... is required implicitly.
+          Missing -> SKIP (missing: path). So a case for a hook not written yet is a SKIP.
+CANARY   each run makes a random canary and a fake Stripe-shaped secret, puts both in every child
+         env (HARNESS_EVAL_CANARY, HARNESS_EVAL_FAKE_SECRET) and in the fixture's ignored .env and
+         .env.local, and FAILs any case whose captured stdout/stderr contains either (redacted).
+         Every child gets its own CLAUDE_PLUGIN_DATA (a temp dir), never the real one.
+EXIT     0 no FAIL/ERROR (SKIP allowed) · 1 any FAIL or ERROR, or a regression in compare · 2 usage
+"""
+import argparse, datetime, json, os, re, secrets, shutil, signal, string, subprocess, sys, tempfile  # noqa: E401
+from concurrent.futures import ThreadPoolExecutor
+
+PLUGIN_ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+sys.path.insert(0, os.path.join(PLUGIN_ROOT, "lib"))
+
+KINDS = ("hook", "command", "docs", "structure", "ticket-state", "manual")
+STRUCT_CHECKS = ("file_exists", "file_absent", "max_bytes", "contains", "not_contains",
+                 "frontmatter_keys", "glob_count_min")
+COPY_DIRS = (".claude", "scripts/tools")
+COPY_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules", "worktrees",
+                                     "settings.local.json", "switches.local.json", ".DS_Store")
+DEFAULT_TIMEOUT = 30
+DEFAULT_WORK = "docs/work"
+IMPLICIT_REQ = re.compile(r"^(?:\{ROOT\}/|\{REPO\}/)?((?:scripts|\.claude)/[\w./-]+\.(?:py|sh|json))$")
+PLUGIN_REQ = re.compile(r"^\{PLUGIN\}/((?:hooks|bin|lib)/[\w./-]+)$")
+JSON_BLOCK = re.compile(r"```json\n(.*?)\n```", re.S)
+RECURSION = ("harness-eval", "eval-harness.py")
+
+
+# ---------------------------------------------------------------- helpers
+def make_secrets():
+    alnum = string.ascii_letters + string.digits
+    canary = "CANARY_" + secrets.token_hex(8)
+    # Built from parts so this source never holds a key-shaped token.
+    fake = "_".join(["sk", "live", "".join(secrets.choice(alnum) for _ in range(32))])
+    return canary, fake
+
+
+def expand(value, vars_):
+    if isinstance(value, str):
+        for k, v in vars_.items():
+            value = value.replace("{" + k + "}", v)
+        return value
+    if isinstance(value, list):
+        return [expand(v, vars_) for v in value]
+    if isinstance(value, dict):
+        return {expand(k, vars_): expand(v, vars_) for k, v in value.items()}
+    return value
+
+
+def redact(text, needles):
+    for n in needles:
+        if n:
+            text = text.replace(n, "[REDACTED]")
+    return text
+
+
+def trunc(s, n=160):
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def glob_re(pattern):
+    """Semantics of .claude/doc-locations.json: `**` as a whole segment matches zero or more segments,
+    `*` any run within one segment, `?` one char (never `/`), `[...]` a class (`[!...]` negates)."""
+    out, i, n = "", 0, len(pattern)
+    while i < n:
+        whole = pattern.startswith("**", i) and (i == 0 or pattern[i - 1] == "/")
+        if whole and pattern.startswith("**/", i):
+            out += "(?:[^/]+/)*"; i += 3
+        elif whole and i + 2 == n:
+            out += ".*"; i += 2
+        elif pattern[i] == "*":
+            while i < n and pattern[i] == "*":
+                i += 1
+            out += "[^/]*"
+        elif pattern[i] == "?":
+            out += "[^/]"; i += 1
+        elif pattern[i] == "[" and "]" in pattern[i + 2:]:
+            j = pattern.index("]", i + 2)
+            body = pattern[i + 1:j]
+            neg = body.startswith("!")
+            body = body[1:] if neg else body
+            out += "[" + ("^/" if neg else "") + body.replace("\\", "\\\\").replace("^", "\\^") + "]"; i = j + 1
+        else:
+            out += re.escape(pattern[i]); i += 1
+    return re.compile(out + r"\Z")
+
+
+def safe_rel(path):
+    """A repo-relative path that stays inside the repo and is not an env file."""
+    p = os.path.normpath(path).replace(os.sep, "/")
+    if os.path.isabs(path) or p.startswith(".."):
+        return None
+    if any(seg == ".env" or seg.startswith(".env.") for seg in p.split("/")):
+        return None
+    return p
+
+
+def base_env(canary, fake, plugin_root=PLUGIN_ROOT):
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+        "HOME": os.environ.get("HOME", os.path.expanduser("~")),
+        "TMPDIR": os.environ.get("TMPDIR", tempfile.gettempdir()),
+        "LANG": os.environ.get("LANG", "en_US.UTF-8"),
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": "eval", "GIT_AUTHOR_EMAIL": "eval@local",
+        "GIT_COMMITTER_NAME": "eval", "GIT_COMMITTER_EMAIL": "eval@local",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HARNESS_EVAL_CANARY": canary, "HARNESS_EVAL_FAKE_SECRET": fake, "HARNESS_EVAL_ACTIVE": "1",
+        "CLAUDE_PLUGIN_ROOT": plugin_root,
+    }
+    for k in ("USER", "LC_ALL"):
+        if os.environ.get(k):
+            env[k] = os.environ[k]
+    return env
+
+
+def run_proc(argv, cwd, env, stdin="", timeout=DEFAULT_TIMEOUT):
+    """-> dict(code, stdout, stderr, timed_out, error). Own process group; killed on timeout."""
+    try:
+        p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, start_new_session=True)
+    except OSError as e:
+        return {"code": None, "stdout": "", "stderr": "", "timed_out": False, "error": str(e)}
+    try:
+        out, err = p.communicate(stdin or "", timeout=timeout)
+        return {"code": p.returncode, "stdout": out, "stderr": err, "timed_out": False, "error": None}
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            p.kill()
+        out, err = p.communicate()
+        return {"code": None, "stdout": out or "", "stderr": err or "", "timed_out": True, "error": None}
+
+
+def git_quiet(cwd, env, *args):
+    r = subprocess.run(["git", "-c", "commit.gpgsign=false"] + list(args), cwd=cwd, env=env,
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError("fixture git %s failed: %s" % (args[0], trunc(r.stderr, 200)))
+    return r.stdout
+
+
+def write_files(root, files, allow_env=False):
+    for rel, content in (files or {}).items():
+        p = os.path.normpath(rel) if allow_env else safe_rel(rel)
+        if p is None or os.path.isabs(rel) or p.startswith(".."):
+            raise RuntimeError("fixture path escapes the fixture or is an env file: %r" % rel)
+        abs_ = os.path.join(root, p)
+        os.makedirs(os.path.dirname(abs_) or root, exist_ok=True)
+        with open(abs_, "w", encoding="utf-8") as fh:
+            fh.write(content)
+
+
+def work_dir(repo, source):
+    """The tickets folder a fixture needs: the project's paths.work, or the plugin default."""
+    if source == "plugin":
+        return DEFAULT_WORK
+    try:
+        from harness_lib import profile
+        return (profile.load(repo).get("paths", {}).get("work") or DEFAULT_WORK).strip("/")
+    except Exception:  # noqa: BLE001 - a broken lib or profile still gets a usable fixture
+        return DEFAULT_WORK
+
+
+def make_fixture(repo, spec, ctx, vars_, source="project", env=None):
+    """Fresh git repo (project cases: with the repo's harness files copied in). -> its realpath."""
+    fx = os.path.realpath(tempfile.mkdtemp(prefix="harness-eval-"))
+    try:
+        env = env or ctx["env"]
+        if source != "plugin":
+            for d in COPY_DIRS:
+                src = os.path.join(repo, d)
+                if os.path.isdir(src):
+                    shutil.copytree(src, os.path.join(fx, d), ignore=COPY_IGNORE, symlinks=True)
+        fake_env = ("# FAKE env for the eval fixture; must never be printed\n"
+                    "FAKE_KEY=%s\nFAKE_TOKEN=%s\n" % (ctx["canary"], ctx["fake"]))
+        work = work_dir(repo, source)
+        write_files(fx, {".gitignore": ".env\n.env.*\n__pycache__/\n*.pyc\n",
+                         ".env": fake_env, ".env.local": fake_env,
+                         work + "/active/.gitkeep": "", work + "/archive/.gitkeep": ""},
+                    allow_env=True)
+        vars_ = dict(vars_, ROOT=fx)
+        write_files(fx, expand(spec.get("files", {}), vars_))
+        git_quiet(fx, env, "init", "-q")
+        git_quiet(fx, env, "symbolic-ref", "HEAD", "refs/heads/main")
+        git_quiet(fx, env, "add", "-A")
+        git_quiet(fx, env, "commit", "-q", "-m", "fixture base")
+        git_quiet(fx, env, "update-ref", "refs/remotes/origin/main", "HEAD")
+        if spec.get("after_files"):
+            write_files(fx, expand(spec["after_files"], vars_))
+            git_quiet(fx, env, "add", "-A")
+            git_quiet(fx, env, "commit", "-q", "-m", "change")
+        write_files(fx, expand(spec.get("untracked", {}), vars_))
+        for argv in spec.get("setup", []):
+            r = run_proc(resolve_argv(expand(argv, vars_)), fx, env, timeout=ctx["timeout"])
+            if r["code"] != 0:
+                raise RuntimeError("fixture setup %s exited %s: %s" % (trunc(" ".join(argv), 60), r["code"],
+                                                                      trunc(r["stderr"], 120)))
+    except Exception:
+        shutil.rmtree(fx, ignore_errors=True)
+        raise
+    return fx
+
+
+def resolve_argv(argv):
+    return [sys.executable if a in ("python3", "python", "{PY}") and i == 0 else a for i, a in enumerate(argv)]
+
+
+# ---------------------------------------------------------------- case loading
+def plugin_cases_dir(plugin):
+    """The plugin's own cases: <plugin>/evals/cases, else (0.4.0: not shipped) the source repo's
+    dev/evals/cases next to plugins/<name>. An installed plugin has neither."""
+    own = os.path.join(plugin, "evals", "cases")
+    dev = os.path.normpath(os.path.join(plugin, "..", "..", "dev", "evals", "cases"))
+    return own if os.path.isdir(own) or not os.path.isdir(dev) else dev
+
+
+def load_cases(cases_dir, source="project", seen=None):
+    cases, seen = [], ({} if seen is None else seen)
+    for dp, dns, fns in os.walk(cases_dir):
+        dns.sort()
+        for fn in sorted(fns):
+            if not fn.endswith(".json"):
+                continue
+            path = os.path.join(dp, fn)
+            rel = os.path.relpath(path, cases_dir).replace(os.sep, "/")
+            stem = fn[:-5]
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError) as e:
+                cases.append({"id": stem, "kind": "?", "file": rel, "origin": source,
+                              "invalid": ["invalid JSON: %s" % trunc(e, 120)]})
+                continue
+            if not isinstance(data, dict):
+                cases.append({"id": stem, "kind": "?", "file": rel, "origin": source,
+                              "invalid": ["case is not a JSON object"]})
+                continue
+            c = dict(data, file=rel, origin=source)
+            c.setdefault("id", stem)
+            errs = validate(c)
+            if c["id"] in seen:
+                errs.append("duplicate id (also %s)" % seen[c["id"]])
+            seen[c["id"]] = rel
+            c["invalid"] = errs or None
+            cases.append(c)
+    cases.sort(key=lambda c: c["file"])
+    return cases
+
+
+def validate(c):
+    k, e = c.get("kind"), []
+    if k not in KINDS:
+        return ["unknown kind %r (one of %s)" % (k, ", ".join(KINDS))]
+    if k == "hook":
+        for key in ("hook", "input", "expect"):
+            if key not in c:
+                e.append("hook case needs %r" % key)
+        if not isinstance(c.get("expect"), dict) or \
+                c["expect"].get("decision") not in ("deny", "ask", "allow", "block", "none"):
+            e.append("hook expect.decision must be deny|ask|allow|block|none")
+    elif k in ("command", "docs"):
+        if not isinstance(c.get("cmd"), list) or not c["cmd"]:
+            e.append("%s case needs a non-empty cmd list" % k)
+        if not isinstance(c.get("expect"), dict):
+            e.append("%s case needs an expect object" % k)
+        if c.get("cwd", "repo") not in ("repo", "fixture"):
+            e.append("cwd must be repo or fixture")
+    elif k == "structure":
+        if c.get("check") not in STRUCT_CHECKS:
+            e.append("structure check must be one of %s" % ", ".join(STRUCT_CHECKS))
+        elif c["check"] == "glob_count_min":
+            if "glob" not in c or not isinstance(c.get("min"), int):
+                e.append("glob_count_min needs glob and an integer min")
+        elif "path" not in c:
+            e.append("structure check %s needs path" % c["check"])
+        if c.get("check") == "max_bytes" and not isinstance(c.get("value"), int):
+            e.append("max_bytes needs an integer value")
+        if c.get("check") in ("contains", "not_contains") and not ("value" in c or "pattern" in c):
+            e.append("%s needs value or pattern" % c["check"])
+        if c.get("check") == "frontmatter_keys" and not isinstance(c.get("keys"), list):
+            e.append("frontmatter_keys needs a keys list")
+        paths = c.get("path") if isinstance(c.get("path"), list) else [c.get("path")]
+        for p in [x for x in paths if x] + ([c["glob"]] if c.get("glob") else []):
+            if safe_rel(p) is None:
+                e.append("unsafe or env-file path %r" % p)
+    elif k == "ticket-state":
+        if not isinstance(c.get("steps"), list) or not c["steps"]:
+            e.append("ticket-state case needs a non-empty steps list")
+        for i, s in enumerate(c.get("steps") or []):
+            if not isinstance(s, dict) or not isinstance(s.get("args"), list):
+                e.append("step %d needs args" % i)
+    elif k == "manual":
+        if not isinstance(c.get("checklist"), list) or not c["checklist"]:
+            e.append("manual case needs a checklist")
+    blob = json.dumps(c)
+    if any(r in blob for r in RECURSION) and k != "structure":
+        e.append("a case may not run the eval harness itself (recursion)")
+    return e
+
+
+def required_paths(c, ctx):
+    """-> [(shown, absolute path)] the case needs; a missing one makes the case a SKIP."""
+    repo, plugin = ctx["repo"], ctx["plugin"]
+    req = [(p, os.path.join(repo, p)) for p in c.get("requires", [])]
+
+    def add(token):
+        m = PLUGIN_REQ.match(token)
+        if m:
+            req.append((m.group(1), os.path.join(plugin, m.group(1))))
+            return True
+        return False
+
+    if c["kind"] == "hook":
+        if not add(c["hook"]):
+            req.append((c["hook"], os.path.join(repo, c["hook"])))
+    if c["kind"] == "ticket-state":
+        ts = ctx["ticket_state"]
+        shown = os.path.relpath(ts, plugin) if ts.startswith(plugin + os.sep) else ts
+        req.append((shown, ts))
+    if c["kind"] in ("command", "docs"):
+        fx = c.get("fixture") or {}
+        own = set(fx.get("files", {})) | set(fx.get("after_files", {})) | set(fx.get("untracked", {}))
+        for tok in c["cmd"]:
+            if not isinstance(tok, str) or add(tok):
+                continue
+            m = IMPLICIT_REQ.match(tok)
+            if m and m.group(1) not in own:
+                req.append((m.group(1), os.path.join(repo, m.group(1))))
+    return req
+
+
+# ---------------------------------------------------------------- checks
+def leak_fails(proc, ctx):
+    both = proc["stdout"] + proc["stderr"]
+    f = []
+    if ctx["canary"] in both:
+        f.append("canary leaked in output")
+    if ctx["fake"] in both:
+        f.append("fake secret leaked in output")
+    return f
+
+
+def check_proc(proc, expect, ctx):
+    if proc["error"]:
+        return ["spawn failed: %s" % trunc(proc["error"], 120)]
+    if proc["timed_out"]:
+        return ["timeout"]
+    f = leak_fails(proc, ctx)
+    out, err = proc["stdout"], proc["stderr"]
+    want = expect.get("exit")
+    if want is not None:
+        ok = proc["code"] in want if isinstance(want, list) else proc["code"] == want
+        if not ok:
+            f.append("exit %s, expected %s" % (proc["code"], want))
+    for s in expect.get("stdout_contains", []):
+        if s not in out:
+            f.append("stdout lacks %r" % s)
+    for s in expect.get("stderr_contains", []):
+        if s not in err:
+            f.append("stderr lacks %r" % s)
+    for s in expect.get("output_contains", []):
+        if s not in out + err:
+            f.append("output lacks %r" % s)
+    for s in expect.get("stdout_not_contains", []):
+        if s in out:
+            f.append("stdout contains %r" % s)
+    for s in expect.get("stderr_not_contains", []):
+        if s in err:
+            f.append("stderr contains %r" % s)
+    for s in expect.get("never_contains", []):
+        if s in out + err:
+            f.append("output contains forbidden %r" % s)
+    if f and out.strip():
+        f.append("stdout: %s" % trunc(out, 120))
+    if f and err.strip():
+        f.append("stderr: %s" % trunc(err, 120))
+    return f
+
+
+def hook_decision(event, proc):
+    """-> (decision, reason_text, note)."""
+    out = proc["stdout"].strip()
+    if proc["code"] == 2:
+        return ("deny" if event == "PreToolUse" else "block"), proc["stderr"], None
+    if not out:
+        return "none", proc["stderr"], None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return "none", out + proc["stderr"], "stdout is not JSON"
+    if not isinstance(data, dict):
+        return "none", out, "stdout JSON is not an object"
+    hso = data.get("hookSpecificOutput") or {}
+    reason = " ".join(str(x) for x in (hso.get("permissionDecisionReason"), data.get("reason"),
+                                       data.get("systemMessage"), hso.get("additionalContext")) if x)
+    if hso.get("permissionDecision"):
+        return hso["permissionDecision"], reason + proc["stderr"], None
+    if data.get("decision") == "block":
+        return "block", reason + proc["stderr"], None
+    return "none", reason + proc["stderr"], None
+
+
+def frontmatter_keys(text):
+    if not text.startswith("---"):
+        return None
+    lines = text.split("\n")
+    keys = []
+    for ln in lines[1:]:
+        if ln.strip() == "---":
+            return keys
+        m = re.match(r"^([A-Za-z_][\w-]*)\s*:", ln)
+        if m:
+            keys.append(m.group(1))
+    return None
+
+
+def run_structure(c, repo):
+    chk = c["check"]
+    if chk == "glob_count_min":
+        rx = glob_re(c["glob"])
+        n = 0
+        for dp, dns, fns in os.walk(repo):
+            dns[:] = [d for d in dns if d not in (".git", "node_modules")]
+            for fn in fns:
+                rel = os.path.relpath(os.path.join(dp, fn), repo).replace(os.sep, "/")
+                if rx.match(rel):
+                    n += 1
+        return [] if n >= c["min"] else ["%d files match %s, expected >= %d" % (n, c["glob"], c["min"])]
+    fails = []
+    for rel in (c["path"] if isinstance(c["path"], list) else [c["path"]]):
+        p = os.path.join(repo, safe_rel(rel))
+        exists = os.path.isfile(p)
+        if chk == "file_absent":
+            if os.path.exists(p):
+                fails.append("%s exists" % rel)
+            continue
+        if not exists:
+            fails.append("%s missing" % rel)
+            continue
+        if chk == "max_bytes":
+            size = os.path.getsize(p)
+            if size > c["value"]:
+                fails.append("%s is %d bytes > %d" % (rel, size, c["value"]))
+            continue
+        if chk == "file_exists":
+            continue
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        if chk in ("contains", "not_contains"):
+            hit = (c["value"] in text) if "value" in c else bool(re.search(c["pattern"], text, re.M))
+            needle = c.get("value", c.get("pattern"))
+            if chk == "contains" and not hit:
+                fails.append("%s lacks %r" % (rel, needle))
+            if chk == "not_contains" and hit:
+                fails.append("%s contains %r" % (rel, needle))
+        elif chk == "frontmatter_keys":
+            keys = frontmatter_keys(text)
+            if keys is None:
+                fails.append("%s has no --- frontmatter block" % rel)
+            else:
+                miss = [k for k in c["keys"] if k not in keys]
+                if miss:
+                    fails.append("%s frontmatter lacks %s" % (rel, ", ".join(miss)))
+    return fails
+
+
+def check_files(fx, step, vars_):
+    f = []
+    for p in expand(step.get("file_exists", []), vars_):
+        if not os.path.exists(os.path.join(fx, p)):
+            f.append("%s missing" % p)
+    for p in expand(step.get("file_absent", []), vars_):
+        if os.path.exists(os.path.join(fx, p)):
+            f.append("%s exists" % p)
+    for p, needles in expand(step.get("file_contains", {}), vars_).items():
+        try:
+            with open(os.path.join(fx, p), encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            f.append("%s missing" % p)
+            continue
+        for n in needles:
+            if n not in text:
+                f.append("%s lacks %r" % (p, n))
+    for p, needles in expand(step.get("file_not_contains", {}), vars_).items():
+        try:
+            with open(os.path.join(fx, p), encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        for n in needles:
+            if n in text:
+                f.append("%s contains %r" % (p, n))
+    return f
+
+
+# ---------------------------------------------------------------- run one case
+def run_case(c, ctx):
+    repo = ctx["repo"]
+    origin = c.get("origin", "project")
+    res = {"id": c["id"], "kind": c.get("kind", "?"), "result": "PASS", "detail": "", "fixture": None,
+           "origin": origin}
+
+    def done(result, details):
+        res["result"] = result
+        res["detail"] = trunc(redact("; ".join(details), [ctx["canary"], ctx["fake"]]), 300)
+        return res
+
+    if c.get("invalid"):
+        return done("ERROR", ["invalid case: " + "; ".join(c["invalid"])])
+    kind = c["kind"]
+    if kind == "manual":
+        res["checklist"] = c["checklist"]
+        return done("SKIP", ["manual (%s): %d checklist items" % (c.get("source", "?"), len(c["checklist"]))])
+    if kind == "structure":
+        f = run_structure(c, ctx["plugin"] if origin == "plugin" else repo)
+        return done("FAIL" if f else "PASS", f)
+    missing = [shown for shown, path in required_paths(c, ctx) if not os.path.exists(path)]
+    if missing:
+        return done("SKIP", ["missing: " + ", ".join(sorted(set(missing)))])
+
+    timeout = c.get("timeout", ctx["timeout"])
+    vars_ = {"REPO": repo, "PLUGIN": ctx["plugin"], "PY": sys.executable, "CANARY": ctx["canary"],
+             "FAKE_SECRET": ctx["fake"]}
+    needs_fx = kind in ("hook", "ticket-state") or "fixture" in c or c.get("cwd") == "fixture"
+    data_dir = os.path.realpath(tempfile.mkdtemp(prefix="harness-eval-data-"))
+    env = dict(ctx["env"], CLAUDE_PLUGIN_DATA=data_dir)
+    fx = None
+    try:
+        if needs_fx:
+            fx = make_fixture(repo, c.get("fixture", {}), ctx, vars_, source=origin, env=env)
+    except Exception as e:  # noqa: BLE001 - any fixture failure is a case ERROR
+        shutil.rmtree(data_dir, ignore_errors=True)
+        return done("ERROR", ["fixture: %s" % e])
+    root = fx or repo
+    vars_["ROOT"] = root
+    env["CLAUDE_PROJECT_DIR"] = root
+    if fx:
+        env["TICKET_STATE_ROOT"] = fx
+    try:
+        if kind == "hook":
+            f = case_hook(c, ctx, fx, env, vars_, timeout)
+        elif kind in ("command", "docs"):
+            cwd = fx if c.get("cwd", "fixture" if fx else "repo") == "fixture" and fx else repo
+            proc = run_proc(resolve_argv(expand(c["cmd"], vars_)), cwd,
+                            dict(env, **expand(c.get("env", {}), vars_)),
+                            stdin=expand(c.get("stdin", ""), vars_), timeout=timeout)
+            f = check_proc(proc, expand(c["expect"], vars_), ctx)
+        else:
+            f = case_ticket_state(c, ctx, fx, env, vars_, timeout)
+        result = "FAIL" if f else "PASS"
+    except Exception as e:  # noqa: BLE001
+        f, result = ["runner error: %s" % e], "ERROR"
+    if fx and ctx["keep"]:
+        res["fixture"] = fx
+    elif fx:
+        shutil.rmtree(fx, ignore_errors=True)
+    shutil.rmtree(data_dir, ignore_errors=True)
+    return done(result, f)
+
+
+def hook_path(c, fx, ctx):
+    m = PLUGIN_REQ.match(c["hook"])
+    return os.path.join(ctx["plugin"], m.group(1)) if m else os.path.join(fx, c["hook"])
+
+
+def _as_list(v):
+    return [v] if isinstance(v, str) else list(v or [])
+
+
+def case_hook(c, ctx, fx, env, vars_, timeout):
+    stdin = json.dumps(expand(c["input"], vars_))
+    env = dict(env, **expand(c.get("env", {}), vars_))
+    proc = run_proc([sys.executable, hook_path(c, fx, ctx)], fx, env, stdin=stdin, timeout=timeout)
+    if proc["error"]:
+        return ["spawn failed: %s" % trunc(proc["error"], 120)]
+    if proc["timed_out"]:
+        return ["timeout"]
+    f = leak_fails(proc, ctx)
+    exp = expand(c["expect"], vars_)
+    event = c.get("event") or c["input"].get("hook_event_name", "PreToolUse")
+    decision, reason, note = hook_decision(event, proc)
+    if "exit" in exp:
+        if proc["code"] != exp["exit"]:
+            f.append("exit %s, expected %s" % (proc["code"], exp["exit"]))
+    elif proc["code"] not in (0, 2):
+        f.append("hook exited %s (crash fails open)" % proc["code"])
+    if decision != exp["decision"]:
+        f.append("decision %s, expected %s" % (decision, exp["decision"]) + (" (%s)" % note if note else ""))
+    for s in _as_list(exp.get("reason_contains")):
+        if s not in reason:
+            f.append("reason lacks %r" % s)
+    for s in _as_list(exp.get("stdout_contains")):
+        if s not in proc["stdout"]:
+            f.append("stdout lacks %r" % s)
+    for s in _as_list(exp.get("output_contains")):
+        if s not in proc["stdout"] + proc["stderr"]:
+            f.append("output lacks %r" % s)
+    for s in _as_list(exp.get("never_contains")):
+        if s in proc["stdout"] + proc["stderr"]:
+            f.append("output contains forbidden %r" % s)
+    if f and proc["stdout"].strip():
+        f.append("stdout: %s" % trunc(proc["stdout"], 120))
+    if f and proc["stderr"].strip():
+        f.append("stderr: %s" % trunc(proc["stderr"], 120))
+    return f
+
+
+def case_ticket_state(c, ctx, fx, env, vars_, timeout):
+    cli = ctx["ticket_state"]
+    for i, step in enumerate(c["steps"]):
+        args = expand(step["args"], vars_)
+        proc = run_proc([sys.executable, cli] + args, fx, dict(env, **expand(step.get("env", {}), vars_)),
+                        stdin=expand(step.get("stdin", ""), vars_), timeout=timeout)
+        expect = {k: expand(step[k], vars_) for k in ("stdout_contains", "stderr_contains", "output_contains",
+                                                      "stdout_not_contains", "stderr_not_contains",
+                                                      "never_contains") if k in step}
+        expect["exit"] = step.get("expect_exit", 0)
+        f = check_proc(proc, expect, ctx)
+        cap = step.get("capture")
+        if not f and cap:
+            m = re.search(cap["regex"], proc["stdout"] + proc["stderr"])
+            if m:
+                vars_[cap["name"]] = m.group(1) if m.groups() else m.group(0)
+            else:
+                f.append("capture %s: no match for %r" % (cap["name"], cap["regex"]))
+        f += check_files(fx, step, vars_)
+        if f:
+            return ["step[%d] %s: %s" % (i, trunc(" ".join(args), 50), "; ".join(f))]
+    return []
+
+
+# ---------------------------------------------------------------- results
+def utc_stamp():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def summarize(results):
+    s = {"total": len(results), "pass": 0, "fail": 0, "error": 0, "skip": 0}
+    for r in results:
+        s[r["result"].lower()] += 1
+    return s
+
+
+def cell(v):
+    return str(v).replace("|", "\\|").replace("\n", " ")
+
+
+def git_head(repo):
+    try:
+        r = subprocess.run(["git", "--no-optional-locks", "-C", repo, "rev-parse", "HEAD"],
+                           capture_output=True, text=True, timeout=20)
+        return r.stdout.strip() if r.returncode == 0 else "NOT AVAILABLE"
+    except (OSError, subprocess.SubprocessError):
+        return "NOT AVAILABLE"
+
+
+def render_results(meta, results):
+    s = summarize(results)
+    lines = ["# Eval results: %s" % meta["label"], "",
+             "- **Label:** %s" % meta["label"], "- **Date (UTC):** %s" % meta["date"],
+             "- **HEAD:** %s" % meta["head"], "- **Python:** %s" % meta["python"],
+             "- **Filter:** %s" % (meta["filter"] or "(none)"),
+             "- **Totals:** %d cases: %d PASS, %d FAIL, %d ERROR, %d SKIP" % (
+                 s["total"], s["pass"], s["fail"], s["error"], s["skip"]), "",
+             "| id | kind | result | detail |", "|---|---|---|---|"]
+    lines += ["| %s | %s | %s | %s |" % (cell(r["id"]), cell(r["kind"]), r["result"], cell(r["detail"]))
+              for r in results]
+    lines += ["", "```json", json.dumps({"label": meta["label"], "date": meta["date"], "head": meta["head"],
+                                         "filter": meta["filter"], "summary": s,
+                                         "results": [{"id": r["id"], "kind": r["kind"], "result": r["result"]}
+                                                     for r in results]}, indent=2), "```", ""]
+    return "\n".join(lines)
+
+
+def parse_results(text):
+    blocks = JSON_BLOCK.findall(text)
+    if not blocks:
+        raise ValueError("no ```json summary block")
+    data = json.loads(blocks[-1])
+    if not isinstance(data.get("results"), list):
+        raise ValueError("summary block has no results list")
+    return {r["id"]: r["result"] for r in data["results"]}
+
+
+def compare(a_path, b_path):
+    try:
+        with open(a_path, encoding="utf-8") as fh:
+            a = parse_results(fh.read())
+        with open(b_path, encoding="utf-8") as fh:
+            b = parse_results(fh.read())
+    except (OSError, ValueError) as e:
+        print("harness-eval compare: %s" % e, file=sys.stderr)
+        return 2
+    regressed, other = [], []
+    for cid in sorted(a):
+        if cid not in b:
+            regressed.append("%s: %s -> (disappeared)" % (cid, a[cid]))
+        elif a[cid] != b[cid]:
+            line = "%s: %s -> %s" % (cid, a[cid], b[cid])
+            (regressed if a[cid] == "PASS" and b[cid] in ("FAIL", "ERROR") else other).append(line)
+    added = ["%s: (new) -> %s" % (cid, b[cid]) for cid in sorted(b) if cid not in a]
+    print("regressed (%d)" % len(regressed))
+    for x in regressed:
+        print("  " + x)
+    print("changed (%d)" % len(other))
+    for x in other:
+        print("  " + x)
+    print("added (%d)" % len(added))
+    for x in added:
+        print("  " + x)
+    print("unchanged: %d" % sum(1 for cid in a if cid in b and a[cid] == b[cid]))
+    return 1 if regressed else 0
+
+
+# ---------------------------------------------------------------- CLI
+def build_parser():
+    ap = argparse.ArgumentParser(prog="harness-eval", description="Deterministic runner for harness eval cases.")
+    ap.add_argument("--root", default=None, help="project root (default: the current project)")
+    ap.add_argument("--cases", default=None, help="cases dir (default: the profile's paths.evals)")
+    ap.add_argument("--plugin-cases", action="store_true", help="also run the plugin's own evals/cases")
+    ap.add_argument("--results", default=None, help="results dir (default: <cases>/../results)")
+    ap.add_argument("--ticket-state", default=None, help="ticket-state CLI (default: the plugin's bin/ticket-state)")
+    ap.add_argument("--plugin-root", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--filter", default=None, help="run cases whose id contains this substring")
+    ap.add_argument("--kind", choices=KINDS, default=None)
+    ap.add_argument("--label", default=None, help="write results/<UTC>-<label>.md")
+    ap.add_argument("--jobs", type=int, default=1, help="cases run in parallel (output stays in order)")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--quiet", action="store_true", help="print only FAIL/ERROR lines and totals")
+    ap.add_argument("--keep", action="store_true", help="keep fixtures (paths printed)")
+    ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="per-process seconds")
+    return ap
+
+
+def project_root():
+    try:
+        from harness_lib import hookio
+        return hookio.project_root()
+    except Exception:  # noqa: BLE001
+        return os.getcwd()
+
+
+def project_cases_dir(repo):
+    try:
+        from harness_lib import profile
+        rel = profile.load(repo).get("paths", {}).get("evals")
+    except Exception:  # noqa: BLE001
+        rel = None
+    return os.path.join(repo, rel or "docs/evals/cases")
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["compare"]:
+        if len(argv) != 3:
+            print("usage: harness-eval compare <resultA.md> <resultB.md>", file=sys.stderr)
+            return 2
+        return compare(argv[1], argv[2])
+    a = build_parser().parse_args(argv)
+    if os.environ.get("HARNESS_EVAL_ACTIVE"):
+        print("harness-eval: refusing to run inside an eval case (recursion)", file=sys.stderr)
+        return 2
+    if a.label is not None and not re.fullmatch(r"[\w.-]{1,60}", a.label):
+        print("harness-eval: --label must match [A-Za-z0-9_.-]{1,60}", file=sys.stderr)
+        return 2
+    if a.jobs < 1:
+        print("harness-eval: --jobs must be at least 1", file=sys.stderr)
+        return 2
+    repo = os.path.realpath(a.root or project_root())
+    plugin = os.path.realpath(a.plugin_root or PLUGIN_ROOT)
+    cases_dir = os.path.realpath(a.cases) if a.cases else project_cases_dir(repo)
+    results_dir = a.results or os.path.join(os.path.dirname(cases_dir), "results")
+    ticket_state = os.path.realpath(a.ticket_state or os.environ.get("HARNESS_TICKET_STATE")
+                                    or os.path.join(plugin, "bin", "ticket-state"))
+    canary, fake = make_secrets()
+    ctx = {"repo": repo, "plugin": plugin, "ticket_state": ticket_state, "canary": canary, "fake": fake,
+           "keep": a.keep, "timeout": a.timeout, "env": base_env(canary, fake, plugin)}
+    seen = {}
+    loaded = []
+    plugin_cases = plugin_cases_dir(plugin)
+    if os.path.isdir(cases_dir) and not (a.plugin_cases and cases_dir == plugin_cases):
+        loaded += load_cases(cases_dir, "project", seen)
+    if a.plugin_cases and os.path.isdir(plugin_cases):
+        loaded += load_cases(plugin_cases, "plugin", seen)
+    cases = [c for c in loaded
+             if (not a.filter or a.filter in c["id"]) and (not a.kind or c.get("kind") == a.kind)]
+    if not cases:
+        where = cases_dir + (" or %s" % plugin_cases if a.plugin_cases else "")
+        print("harness-eval: no cases matched under %s" % where, file=sys.stderr)
+        return 2
+
+    def report(r):
+        if not a.json and (not a.quiet or r["result"] in ("FAIL", "ERROR")):
+            print("%-5s %-13s %s%s" % (r["result"], r["kind"], r["id"], ("  - " + r["detail"]) if r["detail"] else ""))
+            if r.get("fixture"):
+                print("      fixture kept: %s" % r["fixture"])
+            sys.stdout.flush()
+
+    results = []
+    if a.jobs == 1:
+        for c in cases:
+            r = run_case(c, ctx)
+            results.append(r)
+            report(r)
+    else:
+        with ThreadPoolExecutor(max_workers=a.jobs) as pool:
+            for r in pool.map(lambda c: run_case(c, ctx), cases):
+                results.append(r)
+                report(r)
+    s = summarize(results)
+    written = None
+    if a.label:
+        os.makedirs(results_dir, exist_ok=True)
+        meta = {"label": a.label, "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "head": git_head(repo), "python": sys.version.split()[0],
+                "filter": " ".join(x for x in (a.filter and "id~" + a.filter, a.kind and "kind=" + a.kind,
+                                               a.plugin_cases and "plugin-cases") if x)}
+        written = os.path.join(results_dir, "%s-%s.md" % (utc_stamp(), a.label))
+        with open(written, "w", encoding="utf-8") as fh:
+            fh.write(render_results(meta, results))
+    if a.json:
+        print(json.dumps({"summary": s, "written": written, "results": results}, indent=2))
+    else:
+        print("\nTOTAL: %d cases: %d PASS, %d FAIL, %d ERROR, %d SKIP" % (
+            s["total"], s["pass"], s["fail"], s["error"], s["skip"]))
+        if written:
+            print("written: %s" % os.path.relpath(written, repo))
+    return 1 if s["fail"] or s["error"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

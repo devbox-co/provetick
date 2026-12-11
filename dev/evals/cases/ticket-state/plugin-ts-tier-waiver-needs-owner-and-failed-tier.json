@@ -1,0 +1,35 @@
+{
+  "id": "plugin-ts-tier-waiver-needs-owner-and-failed-tier",
+  "kind": "ticket-state",
+  "description": "An owner waiver of a verify tier (approve waive-<tier>) needs the owner's words, a reason and a tier that FAILED in a recorded verify run; done-check stays failed without one.",
+  "steps": [
+    {
+      "args": ["create", "T-901", "--title", "Fixture ticket", "--ac", "works", "--scope", "src"],
+      "expect_exit": 0
+    },
+    {
+      "args": ["approve", "T-901", "waive-harness", "--reason", "red on the main branch"],
+      "expect_exit": 1,
+      "stderr_contains": ["--user-quote"]
+    },
+    {
+      "args": ["approve", "T-901", "waive-harness", "--user-quote", "ship it"],
+      "expect_exit": 1,
+      "stderr_contains": ["--reason"]
+    },
+    {
+      "args": ["approve", "T-901", "waive-harness", "--user-quote", "ship it", "--reason", "red on the main branch"],
+      "expect_exit": 1,
+      "stderr_contains": ["nothing to waive"]
+    },
+    {
+      "args": ["approve", "T-901", "plan", "--user-quote", "ok", "--reason", "x"],
+      "expect_exit": 2
+    },
+    {
+      "args": ["done-check", "T-901"],
+      "expect_exit": 1,
+      "stdout_not_contains": ["ACCEPTED"]
+    }
+  ]
+}

@@ -1,0 +1,2997 @@
+#!/usr/bin/env python3
+"""ticket-state: the ONLY writer of the durable ticket state files.
+
+Files:  <work>/active/<P>-<n>.md, <work>/archive/<P>-<n>.md, where <work> is the profile's
+        paths.work (default docs/work) and <P> its ticketPrefix (default T). <work>/TICKETS.md is a
+        local index (git-ignored, not committed), regenerated after every write.
+Root:   git toplevel of $TICKET_STATE_ROOT, else of $CLAUDE_PROJECT_DIR, else of the cwd.
+Format: frontmatter of strict `key: value` lines between `---` lines (NOT YAML: no quoting, no
+        nesting, one line each, every key present once; `mode` may be absent in older tickets, which
+        then take the mode the profile computes; `kind` (spec|map; absent = task), `parent`,
+        `depends_on`, `claimed_by` and `claimed_at` are written only while set, absent = a task with
+        no parent, no dependencies, unclaimed), then `# T-n: title`, then the sections
+        Objective, Acceptance criteria, Plan, Progress log, Evidence, Failed attempts, Approvals,
+        Blockers, Verification, in that order.
+
+Modes (lean|standard|strict): set on create and set from the profile's modes globs over the scope
+(profile.mode_for_paths), raise-only: an explicit higher mode is kept, a lower one is refused.
+  lean      done-check needs verify PASSED for every required tier + a no-blocking code-reviewer review
+  standard  + a verifier review with verdict PASS
+  strict    + a no-blocking security-reviewer review + an APPROVED plan line (`approve T-n plan`);
+            the plan stop: phase implement/verify/deliver/learn is refused until the plan is approved
+risk=high keeps the legacy rule: it needs a security-reviewer review in any mode.
+Grandfathering: the mode requirements (verifier, security-reviewer, plan stop) apply only to tickets
+created on or after the profile's modesFrom (empty = every ticket); older tickets keep the old rules.
+Spec and map tickets (kind spec|map) that never had scope_paths hold no code: their done gate is no open
+child (a ticket whose parent they are, by its frontmatter or its create record), no blocker and every
+approvals_required item; no criteria, verify or review. A spec or map that has or ever had scope_paths (at
+create or in any `set scope_paths` Progress log line) gets the full task gate. Narrowing or emptying
+scope_paths (an old path the new list no longer covers) needs --user-quote, logged in Approvals as SCOPE.
+The create record is the first Progress log line, `created (risk R, tiers T, mode M[, kind K][, parent
+T-m][, scope p,q])`; append refuses that text. kind and parent are set only by create: validate and
+done-check fail a frontmatter kind or parent that differs from it (no record = task, no parent).
+Paperwork never stales a review or a verify: the fingerprint (verify's, the review's and done-check's;
+one exclude list, FP_EXCLUDES) is of the scope's code only. It leaves out the work folder (ticket
+files), the profile's paths.decisions, paths.facts and paths.glossary (a value that is empty, `.`,
+absolute or holds `..` or a glob is ignored), the evals results folder and .claude/settings.local.json.
+Fail closed (profile.fingerprint_excludes): a work, evals-results or doc path that could cover the whole
+tree, or that holds a file that is not .md or a dot file, is not excluded; validate prints a WARN line.
+Files outside scope_paths never count. (0.4.0: the HARVEST: line is no longer required; retry_budget
+and retries_used stay in the frontmatter for older readers but nothing uses them.)
+Stats (harness_lib.stats, switch `stats`): ticket_event created, mode (the mode changed), done,
+reopened (status leaves done), done_check_fail, reproduced / grilled (an evidence or progress line
+starting REPRODUCED: / ASSUMPTIONS:), each with the ticket's mode. No ticket id, title or text is recorded.
+verify_tiers is never below the tier floor (profile.tiers_for_paths over the scope).
+Mode tiers: profile verify.modeTiers {"standard": [tiers], "strict": [tiers]} is cumulative (a strict
+ticket gets the lean, standard and strict lists). Those tiers are required by done-check on top of the
+declared tiers and the floor, and create / any set raises verify_tiers to them. `show T-n --field
+required_tiers` prints what done-check requires. A tier name the profile does not configure is a
+done-check failure, never dropped.
+Required criteria: profile tickets.requiredCriteria {"strict": [{"id": "X-1", "text": "..."}], ...},
+cumulative like modeTiers. create and every set on an open ticket add the missing ones as acceptance
+criteria `[req:<id>] <text>` (create --ac and add-ac refuse a typed marker for a configured id).
+done-check needs each one checked with evidence, or with `n/a: <reason>` (check-ac refuses a bare n/a
+for them), and names a missing one.
+Both apply under the modesFrom grandfathering, and never to a ticket file without a `mode` line.
+A tier red on the main branch (verify_tier_results keeps FAILED; done-check accepts it and prints an
+`ACCEPTED:` line, the rest of the gate unchanged):
+  baseline  verify's record line says `baseline <tier>=<ref>@<tip>` (written only by `verify --ticket`
+            when every failure is in the main-branch baseline, `verify --baseline`, and none names a
+            changed or scope file) for the run that produced the tier's result, the base ref still
+            points at <tip> after a `git fetch` of it (a failed fetch fails: unverifiable) and this
+            machine holds that baseline record with a valid signature. A moved base ref fails.
+  waiver    `approve T-n waive-<tier> --user-quote "<owner's words>" --reason TEXT`, given while the
+            tier is FAILED; it covers that verify run only (a later run of the tier voids it).
+record-verify --flaky tier/check,... (a check that passed alone on a re-run) adds a FLAKY Evidence line.
+A SCOPED tier (#40: verify's scopedCommand ran over the changed files only) is not a full pass: done-check
+refuses it unless the run that recorded it says `scoped-ok <tier>` (record-verify --scoped-ok, passed by
+verify only when every scoped check of the tier sets scopedAcceptable: true); then it prints `ACCEPTED:`.
+validate --all skips dot files (a `.tmp-` leftover still warns) and files matching profile
+tickets.legacyGlob (a glob or list, relative to the work folder, e.g. "archive/T-*-*.md"): those are
+read-only history, never loaded or written.
+
+Commands:
+  next-id                                    (prints T-YYYYMMDDHHMMSS, local time, free on every branch/worktree;
+                                              profile tickets.idStyle "sequential": T-<highest n + 1> over this
+                                              checkout and the other worktrees, zero padding kept)
+  create T-n --title T [--risk low|medium|high] [--tiers harness,app,db] [--scope p1,p2]
+             [--objective TEXT] [--ac TEXT]... [--owner NAME] [--next TEXT] [--mode lean|standard|strict]
+             [--kind spec|map|task] [--parent T-m]   (kind default task; the parent must exist)
+  show T-n [--field KEY]                     (KEY: a frontmatter key, or required_tiers; kind prints task when absent)
+  set T-n key=value... [--user-quote "owner's words"]   (lowering risk or narrowing/emptying scope_paths
+                                             needs --user-quote; `update` is an alias)
+  add-ac T-n TEXT
+  check-ac T-n AC<k> --evidence REF          (again on a checked AC: the new evidence replaces it, the old is logged)
+  append T-n progress|evidence|blocker|plan TEXT   (blocker also sets the blocker field)
+  append T-n progress|evidence|plan --file PATH    (a multi-line block: each non-blank line becomes its own
+                                             `- <time> <line>` entry, in order, checked like TEXT; one
+                                             refused line refuses the whole file)
+  clear-blocker T-n [--note TEXT]
+  approve T-n ITEM --user-quote TEXT         (ITEM plan = the plan stop)
+  approve T-n waive-<tier> --user-quote TEXT --reason TEXT   (owner waiver of a FAILED tier, this run only)
+  review T-n --reviewer code-reviewer|security-reviewer|verifier|<tickets.reviewers name> --round N
+         --verdict no-blocking|blocking-open (reviewers; APPROVE and WARNING are stored as no-blocking,
+         BLOCK as blocking-open) | PASS|FAIL|PARTIAL (verifier) --findings TEXT
+         (a plugin prefix such as harness: is dropped and the verdict's case does not matter: the
+         canonical form is stored; profile tickets.reviewers lists project reviewers: a name is
+         required in every mode, {"name": N, "modes": [...]} in those modes only, [] = never)
+         (records the review in Evidence with the scope fingerprint; done-check reads the latest per reviewer,
+         for tickets created on or after the profile's reviewRequiredFrom that have a scope)
+  record-verify T-n --result PASSED|FAILED|INCOMPLETE|SCOPED --tiers harness=PASSED,... --fingerprint F
+                --head SHA --command CMD --run-id ID [--tree-changed yes|no]
+                [--baseline tier=<ref>@<sha>,...] [--flaky tier/check,...] [--scoped-ok tier,...]
+                (refused unless $HARNESS_VERIFY_RUN equals --run-id: only `verify --ticket` sets it)
+  done-check T-n                             (exit 0 pass / 1 fail, one line per failing reason; a ticket
+                whose verified content landed on a main branch passes after later changes, see merged)
+  merged [--all [--others]] [--json] [--apply]   my open tickets whose verified content is in a main
+                branch (origin/<b>, else <b>, for each profile mainBranches name; git only, no network,
+                a time budget per ticket: when it runs out the ticket is "not proven", never a pass);
+                --apply sets each one done when done-check passes (read-only without it: no lock);
+                --all lists every owner's tickets, --apply with --all still closes only mine unless
+                --others
+  archive T-n                                (done or abandoned only; moves the file)
+  list [--json] [--all] [--mine] [--parent T-m]   summary [--max N] [--all-owners]
+  validate [T-n | --all | --mine]            fingerprint [--scope T-n]
+                (--mine: only the tickets I own or have claimed, active and archive; skipped when CI is set)
+  depend T-n --on T-m[,T-k] [--remove]       (depends_on; a cycle is refused, an unknown id warns)
+  claim T-n [--force --reason TEXT] [--stale-hours H]   release T-n [--force --reason TEXT]
+                (claimed_by = my identity, claimed_at = now; another developer's claim younger than
+                H hours (default: profile tickets.claimStaleHours, else 24) is refused without --force; a forced or stale takeover is logged)
+  ready [--mine|--all] [--parent T-m] [--json] [--stale-hours H]
+                (status active, every dependency done, unclaimed or claimed by me or a stale claim;
+                --mine (default) = owned or claimed by me; --parent: only that ticket's children;
+                sorted risk, mode, then oldest first)
+
+Exit: 0 ok, 1 precondition or validation failed, 2 usage (stderr also prints one example line of the
+subcommand), 4 lock busy. On any error the ticket
+file is unchanged. Values that look like secrets, or that hold /private/tmp or /Users/ paths, are
+refused. Python 3.9 stdlib only; never touches a database; never runs git add; its only network use
+is done-check's `git fetch` of a baseline's base ref (above). Abbreviated flags are refused.
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+
+import argparse  # noqa: E402
+import datetime  # noqa: E402
+import hashlib  # noqa: E402
+import importlib.machinery  # noqa: E402
+import importlib.util  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import shutil  # noqa: E402
+import stat as _st  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+
+from harness_lib import baseline as baselines, hookio, profile, stats  # noqa: E402
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_LOCK = 0, 1, 2, 4
+SCHEMA = "1"
+LOCK_STALE_SEC = 60
+FIELDS = ["schema", "id", "title", "status", "phase", "risk", "mode", "owner", "created", "updated",
+          "scope_paths", "verify_tiers", "retry_budget", "retries_used", "verify_result",
+          "verify_tier_results", "verify_fingerprint", "verify_at", "verify_head", "verify_command",
+          "verify_run_id", "approvals_required", "blocker", "next_action",
+          "kind", "parent", "depends_on", "claimed_by", "claimed_at"]
+LINK_FIELDS = ("kind", "parent", "depends_on", "claimed_by", "claimed_at")  # written only while set
+OPTIONAL_FIELDS = ("mode",) + LINK_FIELDS
+KINDS = ["spec", "map", "task"]   # a spec holds the spec text in its body; a map is a wayfinder map
+DEFAULT_KIND = "task"             # never written: a ticket without a kind line is a task
+CLAIM_STALE_HOURS = 24
+ISO_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+SECTIONS = ["Objective", "Acceptance criteria", "Plan", "Progress log", "Evidence", "Failed attempts",
+            "Approvals", "Blockers", "Verification"]
+STATUSES = ["active", "blocked", "awaiting-approval", "verifying", "done-pending", "done", "abandoned"]
+PHASES = ["intake", "plan", "implement", "verify", "deliver", "learn", "archive"]
+PLAN_STOP_PHASES = ("implement", "verify", "deliver", "learn")
+RISKS = ["low", "medium", "high"]
+MODES = list(profile.MODES)
+BASE_TIERS = ["harness", "app", "db"]
+RESULTS = ["none", "PASSED", "FAILED", "INCOMPLETE", "SCOPED"]
+TIER_RESULTS = ["PASSED", "FAILED", "INCOMPLETE", "SCOPED"]
+SETTABLE = ["title", "status", "phase", "risk", "mode", "owner", "scope_paths", "verify_tiers",
+            "approvals_required", "next_action"]
+CLOSED = ("done", "abandoned")
+CLOSED_SETTABLE = ("title", "phase", "owner", "next_action")
+PLAN_ITEM = "plan"
+REVIEWERS = ["code-reviewer", "security-reviewer", "verifier"]
+REVIEW_VERDICTS = ["no-blocking", "blocking-open"]
+# The plugin reviewers report APPROVE / WARNING / BLOCK; the gate stores its own two words (any case).
+VERDICT_ALIASES = {"approve": "no-blocking", "warning": "no-blocking", "block": "blocking-open"}
+VERIFIER_VERDICTS = ["PASS", "FAIL", "PARTIAL"]
+REVIEW_RE_TEMPLATE = (r"^- \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ (?:code-review|verification) round (\d+) by "
+                      r"(%s): "
+                      r"verdict=(no-blocking|blocking-open|PASS|FAIL|PARTIAL) fingerprint=(sha256:[0-9a-f]{64}) "
+                      r"findings: \S.*$")
+REVIEW_RE = re.compile(REVIEW_RE_TEMPLATE % "|".join(REVIEWERS))
+REVIEWER_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+REVIEW_FORGE_RE = re.compile(r"code-review\s+round|verification\s+round|verdict\s*=.*fingerprint\s*=|"
+                             r"fingerprint\s*=\s*sha256:", re.I)
+VERIFY_LINE_RE = re.compile(r"^- \S+ run (\S+) (?:merged|replaced): .*fingerprint (sha256:[0-9a-f]{12})\S* "
+                            r"→ verify_result (PASSED|FAILED|INCOMPLETE|SCOPED)$")
+RECORD_RE = re.compile(r"^- \S+ run (\S+) (merged|replaced): reported \S+ \(([^)]*)\)"
+                       r"(?:, baseline ((?:[a-z][a-z0-9_-]*=[A-Za-z0-9._/-]+@[0-9a-f]{40} ?)+))?, tree_changed=")
+SCOPED_OK_RE = re.compile(r", tree_changed=(?:yes|no), scoped-ok ((?:[a-z][a-z0-9_-]* ?)+), head ")
+WAIVE_PREFIX = "waive-"
+WAIVER_RE = re.compile(r"^- \S+ APPROVED waive-([a-z][a-z0-9_-]*): user said \"(.+)\" — reason: (.+) "
+                       r"\(verify run (\S+), tier \1 FAILED\)$")
+AC_OPEN = re.compile(r"^- \[ \] AC(\d+): (.+)$")
+AC_DONE = re.compile(r"^- \[x\] AC(\d+): (.+?) — evidence: (.+)$")
+ITEM_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+FORBIDDEN_PATHS = ("/private/tmp", "/Users/")
+REQ_RE = re.compile(r"^\[req:([A-Za-z0-9._-]+)\] ")
+BARE_NA_RE = re.compile(r"^n\s*/?\s*a\b\W*$", re.I)
+# The create record: the FIRST Progress log line, written only by create (append refuses the text).
+# kind and parent are never set after create, so the frontmatter must match it; absent = task, no parent.
+CREATED_RE = re.compile(r"^- \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ created \((.*)\)$")
+CREATED_FORGE_RE = re.compile(r"^created\s*\(", re.I)
+SET_SCOPE_RE = re.compile(r"^- \S+ set scope_paths: (.*) → (.*)$")
+ENV_FILE = re.compile(r"^\.env(?!\.(?:example|sample|template)$)(?:\..*)?$|\.env$|^\.envrc$", re.I)
+
+# Set from the profile by configure(root) before any command runs.
+CFG = {"work": "docs/work", "prefix": "T", "review_from": "", "tiers": list(BASE_TIERS), "prof": None,
+       "reviewers": [], "reviewer_problems": [], "exclude_warnings": []}
+ID_RE = re.compile(r"^T-\d+$")
+ID_FILE_RE = re.compile(r"^T-\d+\.md$")
+FP_EXCLUDES = []
+MERGE_SCAN_COMMITS = 60           # commits per main branch that touched the scope, oldest first
+MERGE_WINDOW_DAYS = 45            # from two days before the verify: a merge lands after it
+CREATORS_CACHE = "harness-ticket-creators.json"   # in the git common dir, one entry per HEAD
+CREATORS_KEEP = 8                 # entries kept in that file
+MERGED = {}                       # ticket id -> (branch label, commit) found by gate()
+MERGE_UNKNOWN = set()             # ticket ids whose merge check ran out of time (not proven, not refuted)
+MERGE_GATE_BUDGET = 4.0           # seconds the done-check gate spends per ticket (the stop hook gives 10)
+MERGE_LIST_BUDGET = 20.0          # seconds `merged` spends per ticket
+MERGE_BUDGET_ENV = "HARNESS_MERGE_BUDGET"   # seconds; overrides both (tests, slow machines)
+
+
+class TsError(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code, self.msg = code, msg
+
+
+def fail(msg):
+    raise TsError(EXIT_FAIL, msg)
+
+
+def usage(msg):
+    raise TsError(EXIT_USAGE, msg)
+
+
+def _load_secret_scan():
+    path = os.path.join(HERE, "secret-scan")
+    if not os.path.isfile(path):
+        return None
+    loader = importlib.machinery.SourceFileLoader("harness_secret_scan", path)
+    spec = importlib.util.spec_from_loader("harness_secret_scan", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+_SECRETS = _load_secret_scan()
+
+
+def configure(root):
+    """Read the profile: work dir, ticket prefix, review cut-off date, tier names, excludes."""
+    global ID_RE, ID_FILE_RE, REVIEW_RE
+    prof = profile.load(root)
+    CFG["prof"] = prof
+    work = (prof.get("paths", {}).get("work") or "docs/work").strip().strip("/") or "docs/work"
+    CFG["work"] = work
+    prefix = str(prof.get("ticketPrefix") or "T").strip() or "T"
+    CFG["prefix"] = prefix
+    CFG["review_from"] = str(prof.get("reviewRequiredFrom") or "")
+    tiers = list(BASE_TIERS)
+    for name in (prof.get("verify", {}).get("tiers") or {}):
+        if isinstance(name, str) and re.match(r"^[a-z][a-z0-9_-]*$", name) and name not in tiers:
+            tiers.append(name)
+    CFG["tiers"] = tiers
+    ID_RE = re.compile(r"^%s-\d+$" % re.escape(prefix))
+    ID_FILE_RE = re.compile(r"^%s-\d+\.md$" % re.escape(prefix))
+    CFG["reviewers"], CFG["reviewer_problems"] = project_reviewers(prof)
+    REVIEW_RE = re.compile(REVIEW_RE_TEMPLATE % "|".join(REVIEWERS + [n for n, _ in CFG["reviewers"]]))
+    del FP_EXCLUDES[:]
+    CFG["exclude_warnings"] = []
+    FP_EXCLUDES.extend(profile.fingerprint_excludes(prof, root, CFG["exclude_warnings"]))   # shared with harness-gh
+    if _SECRETS is not None:
+        _SECRETS.configure(root)
+
+
+# Profile paths that hold paperwork, not code (profile.DOC_PATH_KEYS, profile.doc_path_exclude).
+DOC_PATH_KEYS = profile.DOC_PATH_KEYS
+doc_path_exclude = profile.doc_path_exclude
+
+
+def project_reviewers(prof):
+    """([(name, modes it is required in)], [problem]) from profile tickets.reviewers (opt-in, #33): each
+    entry is a name, required in every mode, or {"name": ..., "modes": [...]} (modes [] = accepted by
+    review, never required). A name is lower-case letters, digits and -, not a built-in reviewer."""
+    spec = ((prof or {}).get("tickets") or {}).get("reviewers")
+    if spec is None:
+        return [], []
+    if not isinstance(spec, list):
+        return [], ["tickets.reviewers is not a list; fix the profile"]
+    out, bad, seen = [], [], set(REVIEWERS)
+    for i, it in enumerate(spec, 1):
+        name, modes = (it, list(MODES)) if isinstance(it, str) else (
+            (it.get("name"), it.get("modes", list(MODES))) if isinstance(it, dict) else (None, None))
+        if not (isinstance(name, str) and REVIEWER_NAME_RE.match(name) and name not in seen
+                and isinstance(modes, list) and all(m in MODES for m in modes)):
+            bad.append("tickets.reviewers entry %d is malformed (a name of lower-case letters, digits and -, not a "
+                       "built-in reviewer or a repeat, with optional modes from %s); fix the profile"
+                       % (i, "|".join(MODES)))
+            continue
+        seen.add(name)
+        out.append((name, tuple(modes)))
+    return out, bad
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def check_value(label, value):
+    """Refuse multi-line values, secret-shaped values and machine-local temp/home paths."""
+    if value is None:
+        return
+    if "\n" in value or "\r" in value:
+        fail("%s: must be one line" % label)
+    for p in FORBIDDEN_PATHS:
+        if p in value:
+            fail("%s: contains a %s path; use a repo-relative path or an evidence reference" % (label, p))
+    if _SECRETS is None:
+        fail("%s: cannot check for secrets (bin/secret-scan is missing)" % label)
+    types = _SECRETS.find_types(value)
+    if types:
+        fail("%s: looks like a secret (%s); not written" % (label, ", ".join(sorted(set(types)))))
+
+
+# --------------------------------------------------------------------------- root and git
+
+def git_out(root, *args, input_bytes=None, check=True, extra_env=None):
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY"):
+        env.pop(k, None)
+    env.update(extra_env or {})
+    p = subprocess.run(["git", "--no-optional-locks", *args], cwd=root, env=env, input=input_bytes,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if check and p.returncode != 0:
+        fail("git %s exited %d: %s" % (args[0], p.returncode, p.stderr.decode("utf-8", "replace").strip()[:200]))
+    return p.stdout
+
+
+def id_taken_elsewhere(root, tid):
+    """Where else a ticket id lives: another branch's history (any local ref, remote-tracking ref or
+    fetched PR head, via `git log --all`) or another `git worktree list` checkout. None when free.
+    Offline: reads only the local object store and the worktree folders."""
+    files = ["%s/%s/%s.md" % (CFG["work"], d, tid) for d in ("active", "archive")]
+    out = git_out(root, "log", "--all", "-1", "--format=%h", "--", *files, check=False).decode("utf-8", "replace").strip()
+    if out:
+        return "another branch (commit %s in `git log --all`)" % out
+    for path in other_worktrees(root):
+        for rel in files:
+            if os.path.isfile(os.path.join(path, rel)):
+                return "another worktree (%s)" % path
+    return None
+
+
+def other_worktrees(root):
+    """The other `git worktree list` checkouts of this repo (not root)."""
+    here = os.path.realpath(root)
+    wt = git_out(root, "worktree", "list", "--porcelain", check=False).decode("utf-8", "replace")
+    out = []
+    for line in wt.splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree "):].strip()
+            if os.path.realpath(path) != here:
+                out.append(path)
+    return out
+
+
+def find_root():
+    base = os.environ.get("TICKET_STATE_ROOT") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    base = os.path.abspath(base)
+    try:
+        p = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=base, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL)
+        if p.returncode == 0 and p.stdout.strip():
+            return p.stdout.decode().strip()
+    except OSError:
+        pass
+    return base
+
+
+# --------------------------------------------------------------------------- ownership
+
+def local_switches(root):
+    paths = [os.path.join(root, ".claude", "switches.local.json")]
+    common = git_out(root, "rev-parse", "--path-format=absolute", "--git-common-dir",
+                     check=False).decode("utf-8", "replace").strip()
+    if common:
+        paths.append(os.path.join(os.path.dirname(common), ".claude", "switches.local.json"))
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def my_identity(root):
+    """Names that mean "me": the ticket_owner key of switches.local.json (comma list), else git
+    user.name and user.email. The first one is stamped on new tickets."""
+    configured = local_switches(root).get("ticket_owner")
+    if isinstance(configured, str) and configured.strip():
+        return [name.strip() for name in configured.split(",") if name.strip()]
+    names = [git_out(root, "config", key, check=False).decode("utf-8", "replace").strip()
+             for key in ("user.name", "user.email")]
+    return [name for name in names if name]
+
+
+def _creators_cache_path(root):
+    """(cache file, HEAD sha) or (None, ""): the cache lives in the git common dir (shared by worktrees)."""
+    head = git_out(root, "rev-parse", "-q", "--verify", "HEAD", check=False).decode("utf-8", "replace").strip()
+    gdir = git_out(root, "rev-parse", "--git-common-dir", check=False).decode("utf-8", "replace").strip()
+    if not head or not gdir:
+        return None, ""
+    return os.path.join(root, gdir, CREATORS_CACHE), head
+
+
+def _read_creators_cache(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    entries = data.get("entries") if isinstance(data, dict) and data.get("v") == 2 else None
+    return entries if isinstance(entries, dict) else {}
+
+
+def ticket_creators(root):
+    """{ticket id: email of the commit that first added or renamed in its file} over active and archive.
+    The git log over the whole history is the slow part of `list --mine` (seconds on a large repo,
+    and the completion gate gives it a few), so the map is cached in the git common dir, one entry per
+    (HEAD commit, work folder). The map is a pure function of the history reachable from HEAD, so an
+    entry never goes stale; a new HEAD computes (and stores) a new entry. The file keeps the
+    CREATORS_KEEP most recently written entries."""
+    path, head = _creators_cache_path(root)
+    key = "%s:%s" % (head, CFG["work"])
+    entries = _read_creators_cache(path) if path else {}
+    hit = entries.get(key)
+    if isinstance(hit, dict):
+        return hit
+    creators = _ticket_creators_from_git(root)
+    if path:
+        entries.pop(key, None)
+        entries[key] = creators
+        while len(entries) > CREATORS_KEEP:
+            entries.pop(next(iter(entries)))
+        try:
+            tmp = "%s.%d.tmp" % (path, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"v": 2, "entries": entries}, fh)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    return creators
+
+
+def _ticket_creators_from_git(root):
+    out = git_out(root, "log", "-m", "--topo-order", "--diff-filter=AR", "--name-only", "--format=@%ae", "--",
+                  CFG["work"] + "/active", CFG["work"] + "/archive", check=False).decode("utf-8", "replace")
+    creators, author = {}, ""
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("@"):
+            author = line[1:].lower()
+        elif ID_FILE_RE.match(os.path.basename(line)):
+            creators[os.path.basename(line)[:-3]] = author
+    return creators
+
+
+class Ownership:
+    """Mine = owner names me; or owner blank and I first committed the file, or nobody has yet."""
+
+    def __init__(self, root):
+        self.root = root
+        self.names = my_identity(root)
+        self.tokens = set()
+        for name in self.names:
+            name = name.lower()
+            self.tokens.add(name)
+            if "@" in name:
+                self.tokens.add(name.split("@", 1)[0])
+        self.creators = None
+
+    def names_me(self, text):
+        parts = {part.strip() for part in re.split(r"[,;()]", text.lower()) if part.strip()}
+        return bool(parts & self.tokens)
+
+    def is_mine(self, fm):
+        if not self.names:
+            return True
+        owner = (fm.get("owner") or "").strip()
+        if owner:
+            return self.names_me(owner)
+        if self.creators is None:
+            self.creators = ticket_creators(self.root)
+        creator = self.creators.get(fm.get("id"))
+        return creator is None or self.names_me(creator)
+
+
+# --------------------------------------------------------------------------- fingerprint
+
+def scope_list(value):
+    return [t.strip() for t in (value or "").split(",") if t.strip()]
+
+
+def scope_token_error(tok):
+    if tok.startswith("/") or tok.startswith(":") or tok.startswith("-"):
+        return "scope path %r must be repo-relative (no leading /, : or -)" % tok
+    if ".." in tok.split("/"):
+        return "scope path %r must not contain .." % tok
+    if any(c in tok for c in "\t\n\\"):
+        return "scope path %r has an invalid character" % tok
+    return None
+
+
+def fingerprint(root, pathspecs=None):
+    """sha256 over sorted `path\\0mode\\0blobsha1\\n` for tracked + untracked non-ignored files on disk,
+    minus <work>/** and <evals>/../results/**. Env files: presence only, never opened."""
+    specs = list(pathspecs or [])
+    for t in specs:
+        err = scope_token_error(t)
+        if err:
+            fail("scope: " + err)
+    # Exclude magic FIRST: Apple Git 2.39 returns nothing when it follows a single positive spec.
+    out = git_out(root, "ls-files", "-z", "-c", "-o", "--exclude-standard", "--", *FP_EXCLUDES,
+                  *(specs or ["."]))
+    paths = sorted(set(p for p in out.decode("utf-8", "surrogateescape").split("\0") if p),
+                   key=lambda s: s.encode("utf-8", "surrogateescape"))
+    h = hashlib.sha256()
+    for p in paths:
+        rel = p[:-1] if p.endswith("/") else p
+        full = os.path.join(root, rel)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue  # deleted on disk: the fingerprint is the working tree only
+        if _st.S_ISLNK(st.st_mode):
+            mode, blob = "120000", _blob(os.readlink(full).encode("utf-8", "surrogateescape"))
+        elif _st.S_ISDIR(st.st_mode):
+            mode, blob = "160000", "<gitlink>"
+        elif _st.S_ISREG(st.st_mode) and ENV_FILE.search(os.path.basename(rel)):
+            mode, blob = "100644", "<env-not-hashed>"
+        elif _st.S_ISREG(st.st_mode):
+            mode = "100755" if st.st_mode & 0o111 else "100644"
+            blob = _blob_file(full, st.st_size)
+        else:
+            mode, blob = "000000", "<special>"
+        h.update(p.encode("utf-8", "surrogateescape") + b"\0" + mode.encode() + b"\0" + blob.encode() + b"\n")
+    return "sha256:" + h.hexdigest()
+
+
+def _blob(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _blob_file(full, size):
+    s = hashlib.sha1(b"blob %d\0" % size)
+    with open(full, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            s.update(chunk)
+    return s.hexdigest()
+
+
+def _literal_specs(specs):
+    return all(not any(c in s for c in "*?[") and not s.startswith(":") for s in specs)
+
+
+def _excluded(path):
+    for ex in FP_EXCLUDES:
+        base = ex.split(")", 1)[1].rstrip("/") if ex.startswith(":(exclude)") else ""
+        if base and (path == base or path.startswith(base + "/")):
+            return True
+    return False
+
+
+def fingerprint_at(root, commit, specs):
+    """fingerprint() of the scope as committed in `commit` (tracked files only). Same line format
+    and the same env-file and gitlink placeholders, so it equals the on-disk fingerprint of that
+    tree. Literal scope paths are read with ls-tree (only those paths); a glob scope goes through a
+    throwaway index so the pathspecs mean what they mean on disk."""
+    if _literal_specs(specs):
+        out = git_out(root, "ls-tree", "-r", "-z", commit, "--", *specs)
+        entries = {}
+        for rec in out.decode("utf-8", "surrogateescape").split("\0"):
+            meta, _, path = rec.partition("\t")
+            parts = meta.split()
+            if path and len(parts) == 3 and not _excluded(path):
+                entries[path] = (parts[0], parts[2])
+        return _fp_of_entries(entries)
+    fd, idx = tempfile.mkstemp(prefix="harness-fp-", suffix=".index")
+    os.close(fd)
+    os.remove(idx)
+    try:
+        env = {"GIT_INDEX_FILE": idx}
+        git_out(root, "read-tree", commit, extra_env=env)
+        out = git_out(root, "ls-files", "-z", "-s", "--", *FP_EXCLUDES, *specs, extra_env=env)
+    finally:
+        try:
+            os.remove(idx)
+        except OSError:
+            pass
+    entries = {}
+    for rec in out.decode("utf-8", "surrogateescape").split("\0"):
+        meta, _, path = rec.partition("\t")
+        parts = meta.split()
+        if path and len(parts) == 3:
+            entries[path] = (parts[0], parts[1])
+    return _fp_of_entries(entries)
+
+
+def _fp_of_entries(entries):
+    """sha256 over {path: (mode, blob)} in fingerprint()'s format."""
+    h = hashlib.sha256()
+    for p in sorted(entries, key=lambda s: s.encode("utf-8", "surrogateescape")):
+        mode, blob = entries[p]
+        if mode == "160000":
+            blob = "<gitlink>"
+        elif mode in ("100644", "100755") and ENV_FILE.search(os.path.basename(p)):
+            mode, blob = "100644", "<env-not-hashed>"
+        h.update(p.encode("utf-8", "surrogateescape") + b"\0" + mode.encode() + b"\0" + blob.encode() + b"\n")
+    return "sha256:" + h.hexdigest()
+
+
+def main_refs(root):
+    """[(label, ref)] for each profile mainBranches name: origin/<b> when fetched, else the local <b>."""
+    prof = CFG["prof"] or profile.load(root)
+    refs = []
+    for b in prof.get("mainBranches") or ["main", "master"]:
+        if not isinstance(b, str) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$", b):
+            continue
+        for label, ref in (("origin/" + b, "refs/remotes/origin/" + b), (b, "refs/heads/" + b)):
+            if git_out(root, "rev-parse", "-q", "--verify", ref + "^{commit}", check=False).strip():
+                refs.append((label, ref))
+                break
+    return refs
+
+
+def merge_budget(default):
+    try:
+        value = float(os.environ.get(MERGE_BUDGET_ENV, ""))
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+def merged_proof(root, t, deadline=None):
+    """(branch label, commit) when the exact content the ticket last verified (verify_fingerprint
+    over scope_paths) is the scope's content at a commit of a main branch, else None. Works for
+    merge and squash merges and after later changes to the same files; reads git only (no fetch:
+    it knows what the last fetch brought). Scans, oldest first, the first MERGE_SCAN_COMMITS commits
+    per branch that touched the scope in MERGE_WINDOW_DAYS from two days before the verify. A
+    branch that already held that content at verify time gives no proof. `deadline` (a
+    time.monotonic() value): when it passes before the answer is known the result is None (not
+    proven, never a pass) and the ticket id is added to MERGE_UNKNOWN. Accepted limits: a later
+    revert on the main branch, or identical content in a one-file scope, can still prove."""
+    def late():
+        if deadline is not None and time.monotonic() >= deadline:
+            MERGE_UNKNOWN.add(t.id)
+            return True
+        return False
+
+    fp = t.fm["verify_fingerprint"]
+    specs = scope_list(t.fm["scope_paths"])
+    if not fp or not specs or any(scope_token_error(s) for s in specs):
+        return None
+    window = []
+    for key in ("verify_at", "created"):
+        try:
+            start = datetime.datetime.strptime(t.fm[key], "%Y-%m-%dT%H:%M:%SZ") - datetime.timedelta(days=2)
+        except (KeyError, TypeError, ValueError):
+            continue
+        fmt = "%Y-%m-%dT%H:%M:%SZ"
+        window = ["--since=%s" % start.strftime(fmt),
+                  "--until=%s" % (start + datetime.timedelta(days=MERGE_WINDOW_DAYS)).strftime(fmt)]
+        break
+    verified_at = t.fm.get("verify_at") or ""
+    seen = set()
+    for label, ref in main_refs(root):
+        if late():
+            return None
+        if verified_at:
+            # The verified content must be new: if the branch already held it when the ticket was
+            # verified, the ticket changed nothing there and a later edit is not covered by a merge.
+            # --first-parent: the branch's own tip at that time. Without it a merge commit's second
+            # parent (the feature commits, older than the verify) would count as already on the branch.
+            base = git_out(root, "rev-list", "-1", "--first-parent", "--before=%s" % verified_at, ref,
+                           check=False).decode("utf-8", "replace").strip()
+            if late():
+                return None
+            try:
+                if base and fingerprint_at(root, base, specs) == fp:
+                    continue
+            except TsError:
+                pass
+        if late():
+            return None
+        out = git_out(root, "rev-list", "--reverse", *window, ref, "--",
+                      *FP_EXCLUDES, *specs, check=False).decode("utf-8", "replace")
+        for sha in out.split()[:MERGE_SCAN_COMMITS]:
+            if sha in seen:
+                continue
+            seen.add(sha)
+            if late():
+                return None
+            try:
+                if fingerprint_at(root, sha, specs) == fp:
+                    return label, sha
+            except TsError:
+                continue
+    return None
+
+
+# --------------------------------------------------------------------------- mode and tier floor
+
+def scope_files(root, scope):
+    """Repo-relative paths the scope covers (tracked + untracked, not ignored), plus the scope
+    tokens themselves (so a glob can match a directory or a file not yet created)."""
+    toks = [t for t in scope if not scope_token_error(t)]
+    if not toks:
+        return []
+    key = (root, tuple(toks))
+    if key not in _SCOPE_CACHE:  # one command reads the tree once per scope
+        out = git_out(root, "ls-files", "-z", "-c", "-o", "--exclude-standard", "--", *toks,
+                      check=False).decode("utf-8", "surrogateescape")
+        files = set(p for p in out.split("\0") if p)
+        for t in toks:
+            files.add(t.rstrip("/"))
+        _SCOPE_CACHE[key] = sorted(files)
+    return _SCOPE_CACHE[key]
+
+
+_SCOPE_CACHE = {}
+
+
+def computed_mode(root, scope, floor="lean"):
+    return profile.mode_for_paths(CFG["prof"] or profile.load(root), scope_files(root, scope), floor=floor)
+
+
+def mode_max(a, b):
+    a = a if a in MODES else "lean"
+    b = b if b in MODES else "lean"
+    return a if MODES.index(a) >= MODES.index(b) else b
+
+
+def modes_apply(t):
+    """Mode requirements apply to tickets created on or after the profile's modesFrom (empty = all);
+    older tickets keep the legacy pre-mode rules (code-reviewer, + security-reviewer at risk high)."""
+    return profile.modes_apply(CFG["prof"] or {}, t.fm.get("created", ""))
+
+
+def effective_mode(root, t):
+    """The stored mode raised to what the profile computes for the scope; absent = computed."""
+    stored = t.fm.get("mode") or ""
+    return computed_mode(root, scope_list(t.fm["scope_paths"]), floor=stored if stored in MODES else "lean")
+
+
+def tier_floor(root, scope):
+    return [x for x in profile.tiers_for_paths(CFG["prof"] or profile.load(root), scope_files(root, scope))
+            if x in CFG["tiers"]]
+
+
+def ordered_tiers(tiers):
+    return [x for x in CFG["tiers"] if x in tiers]
+
+
+def modes_upto(mode):
+    """The modes a mode's cumulative lists cover: lean .. mode."""
+    return MODES[:MODES.index(mode) + 1] if mode in MODES else MODES[:1]
+
+
+def mode_tier_names(mode):
+    """[(tier, list mode)] from profile verify.modeTiers for lean .. mode, unknown names included."""
+    spec = ((CFG["prof"] or {}).get("verify") or {}).get("modeTiers")
+    out, seen = [], set()
+    for m in modes_upto(mode) if isinstance(spec, dict) else []:
+        for x in spec.get(m) if isinstance(spec.get(m), list) else []:
+            if isinstance(x, str) and x and x not in seen:
+                seen.add(x)
+                out.append((x, m))
+    return out
+
+
+def mode_tiers(mode):
+    return [x for x, _ in mode_tier_names(mode) if x in CFG["tiers"]]
+
+
+def mode_rules_apply(t):
+    """verify.modeTiers and tickets.requiredCriteria: tickets with a `mode` line, under modesFrom."""
+    return "mode" in t.fm and modes_apply(t)
+
+
+def required_tiers(root, t):
+    """Declared tiers first (the legacy order), then the tier floor of the scope, then verify.modeTiers
+    of the effective mode. A ticket file without a `mode` line (written by the legacy tool, never by
+    this one) keeps the legacy rule: declared only; its first write here adds `mode` and raises
+    verify_tiers to the floor (logged)."""
+    declared = scope_list(t.fm["verify_tiers"])
+    if "mode" not in t.fm:
+        return declared
+    out = declared + [x for x in tier_floor(root, scope_list(t.fm["scope_paths"])) if x not in declared]
+    if modes_apply(t):
+        out += [x for x in mode_tiers(effective_mode(root, t)) if x not in out]
+    return out
+
+
+def raise_tiers(root, t, floor=True):
+    """Raise verify_tiers to the tier floor (floor=True) and the mode tiers; logged."""
+    declared = scope_list(t.fm["verify_tiers"])
+    by_floor = set(tier_floor(root, scope_list(t.fm["scope_paths"]))) if floor else set()
+    by_mode = set(mode_tiers(t.fm["mode"])) if mode_rules_apply(t) else set()
+    merged = ordered_tiers(set(declared) | by_floor | by_mode)
+    if merged == declared:
+        return
+    t.fm["verify_tiers"] = ",".join(merged)
+    if by_mode - set(declared) - by_floor:
+        t.add("Progress log", "verify_tiers raised to the tier floor and verify.modeTiers for mode %s: %s"
+              % (t.fm["mode"], t.fm["verify_tiers"]))
+    else:
+        t.add("Progress log", "verify_tiers raised to the tier floor: %s" % t.fm["verify_tiers"])
+
+
+def required_criteria(mode):
+    """([(id, text, list mode)], [problem]) from profile tickets.requiredCriteria for lean .. mode."""
+    spec = ((CFG["prof"] or {}).get("tickets") or {}).get("requiredCriteria")
+    out, bad, seen = [], [], set()
+    for m in modes_upto(mode) if isinstance(spec, dict) else []:
+        items = spec.get(m)
+        if items is None:
+            continue
+        if not isinstance(items, list):
+            bad.append("tickets.requiredCriteria.%s is not a list" % m)
+            continue
+        for i, it in enumerate(items, 1):
+            cid = it.get("id") if isinstance(it, dict) else None
+            text = it.get("text").strip() if isinstance(it, dict) and isinstance(it.get("text"), str) else ""
+            try:
+                ok = bool(isinstance(cid, str) and ITEM_RE.match(cid) and text)
+                if ok:
+                    check_value("tickets.requiredCriteria", text)
+            except TsError:
+                ok = False
+            if not ok:
+                bad.append("tickets.requiredCriteria.%s entry %d is malformed (needs an id of letters, digits, "
+                           ". _ - and a one-line text with no secret or local path)" % (m, i))
+            elif cid not in seen:
+                seen.add(cid)
+                out.append((cid, text, m))
+    return out, bad
+
+
+def refuse_req_marker(text):
+    """A typed `[req:<id>]` for a configured criterion would stand in for the project's own text."""
+    m = REQ_RE.match(text)
+    spec = ((CFG["prof"] or {}).get("tickets") or {}).get("requiredCriteria")
+    if not m or not isinstance(spec, dict):
+        return
+    ids = {it.get("id") for items in spec.values() if isinstance(items, list) for it in items if isinstance(it, dict)}
+    if m.group(1) in ids:
+        fail("[req:%s] is the profile's required criterion %s: only ticket-state adds it (when the mode is set "
+             "or raised); write the criterion without the marker" % (m.group(1), m.group(1)))
+
+
+def req_acs(t):
+    """{criterion id: (n, checked, evidence)} for the ticket's [req:<id>] criteria."""
+    out = {}
+    for n, checked, text, ev in t.acs():
+        m = REQ_RE.match(text)
+        if m:
+            out.setdefault(m.group(1), (n, checked, ev))
+    return out
+
+
+def add_required_criteria(root, t):
+    """Add the profile's required criteria for the ticket's mode that it does not have yet (open
+    tickets only; logged); a done-pending ticket goes back to active."""
+    if t.fm["status"] in CLOSED or not mode_rules_apply(t):
+        return
+    have = req_acs(t)
+    added = False
+    for cid, text, m in required_criteria(effective_mode(root, t))[0]:
+        if cid in have:
+            continue
+        n = max([x[0] for x in t.acs()] or [0]) + 1
+        t.sections["Acceptance criteria"].append("- [ ] AC%d: [req:%s] %s" % (n, cid, text))
+        t.add("Progress log", "added AC%d: required criterion %s (tickets.requiredCriteria, mode %s)" % (n, cid, m))
+        have[cid] = (n, False, "")
+        added = True
+    if added:
+        demote_if_needed(root, t)
+
+
+def mode_rule_reasons(root, t):
+    """done-check reasons from verify.modeTiers names and tickets.requiredCriteria."""
+    if not mode_rules_apply(t):
+        return []
+    mode = effective_mode(root, t)
+    reasons = ["verify.modeTiers.%s names tier %s, which is not a tier of this profile (%s); fix the profile"
+               % (m, x, "|".join(CFG["tiers"])) for x, m in mode_tier_names(mode) if x not in CFG["tiers"]]
+    crit, bad = required_criteria(mode)
+    reasons += bad
+    have = req_acs(t)
+    for cid, _, m in crit:
+        if cid not in have:
+            reasons.append("required criterion %s (tickets.requiredCriteria, mode %s) is missing; "
+                           "`ticket-state set %s mode=%s` adds it" % (cid, m, t.id, mode))
+    for cid, (n, checked, ev) in sorted(have.items(), key=lambda kv: kv[1][0]):
+        if checked and BARE_NA_RE.match(ev.strip()):
+            reasons.append("AC%d (required %s) is n/a without a reason; check-ac it again with "
+                           "--evidence \"n/a: <reason>\"" % (n, cid))
+    return reasons
+
+
+def adopt_legacy(root, t):
+    """First write of a ticket that has no `mode` line: add the computed mode and the tier floor."""
+    t.fm["mode"] = effective_mode(root, t)
+    t.add("Progress log", "mode %s (computed from the profile; first write by the harness plugin)" % t.fm["mode"])
+    if t.fm["status"] in CLOSED:
+        return
+    raise_tiers(root, t)
+    add_required_criteria(root, t)
+    demote_if_needed(root, t)
+
+
+# --------------------------------------------------------------------------- parse / render
+
+class Ticket:
+    def __init__(self, fm, sections, path=None):
+        self.fm, self.sections, self.path = fm, sections, path
+        self.legacy = "mode" not in fm  # written by the legacy tool: no `mode` line yet
+
+    @property
+    def id(self):
+        return self.fm["id"]
+
+    def acs(self):
+        """[(n, checked, text, evidence)]."""
+        out = []
+        for line in self.sections["Acceptance criteria"]:
+            m = AC_DONE.match(line)
+            if m:
+                out.append((int(m.group(1)), True, m.group(2), m.group(3)))
+                continue
+            m = AC_OPEN.match(line)
+            if m:
+                out.append((int(m.group(1)), False, m.group(2), ""))
+        return out
+
+    def add(self, section, text, ts=None):
+        self.sections[section].append("- %s %s" % (ts or now_iso(), text))
+
+
+def parse(text, path="<ticket>"):
+    """Strict parse. Raises TsError(EXIT_FAIL) listing every problem."""
+    problems = []
+    lines = text.split("\n")
+    if not lines or lines[0] != "---":
+        fail("%s: frontmatter must start on line 1 with ---" % path)
+    try:
+        end = lines.index("---", 1)
+    except ValueError:
+        fail("%s: frontmatter has no closing ---" % path)
+    fm = {}
+    for i, line in enumerate(lines[1:end], 2):
+        m = re.match(r"^([a-z_]+):(?: (.*))?$", line)
+        if not m:
+            problems.append("line %d: not a `key: value` line" % i)
+            continue
+        k, v = m.group(1), (m.group(2) or "").strip()
+        if k not in FIELDS:
+            problems.append("line %d: unknown key %s" % (i, k))
+        elif k in fm:
+            problems.append("line %d: duplicate key %s" % (i, k))
+        else:
+            fm[k] = v
+    for k in FIELDS:
+        if k not in fm and k not in OPTIONAL_FIELDS:
+            problems.append("missing key %s" % k)
+    body = lines[end + 1:]
+    while body and body[0] == "":
+        body.pop(0)
+    sections = {s: [] for s in SECTIONS}
+    if not body or not body[0].startswith("# "):
+        problems.append("missing `# T-n: title` heading after the frontmatter")
+    else:
+        body = body[1:]
+    order, cur = [], None
+    for line in body:
+        if line.startswith("## "):
+            cur = line[3:].strip()
+            order.append(cur)
+            if cur not in sections:
+                problems.append("unknown section ## %s" % cur)
+            continue
+        if line.startswith("# "):
+            problems.append("a second # heading in the body")
+            continue
+        if cur in sections:
+            sections[cur].append(line)
+        elif line.strip():
+            problems.append("text outside any section")
+    if order != SECTIONS:
+        problems.append("sections must be exactly, in order: %s (found: %s)" % (", ".join(SECTIONS), ", ".join(order) or "none"))
+    for s in SECTIONS:
+        while sections[s] and sections[s][-1] == "":
+            sections[s].pop()
+        while sections[s] and sections[s][0] == "":
+            sections[s].pop(0)
+    t = Ticket(fm, sections, path)
+    if not problems:
+        problems += validate_ticket(t)
+    if problems:
+        fail("%s: invalid: %s" % (path, "; ".join(problems)))
+    return t
+
+
+def validate_ticket(t):
+    fm, p = t.fm, []
+    if not ID_RE.match(fm["id"]):
+        p.append("id %r does not match %s-<digits>" % (fm["id"], CFG["prefix"]))
+    if fm["schema"] != SCHEMA:
+        p.append("schema must be %s" % SCHEMA)
+    if not fm["title"]:
+        p.append("title is empty")
+    for k, allowed in (("status", STATUSES), ("phase", PHASES), ("risk", RISKS), ("verify_result", RESULTS)):
+        if fm[k] not in allowed:
+            p.append("%s %r not in %s" % (k, fm[k], "|".join(allowed)))
+    if "mode" in fm and fm["mode"] not in MODES:
+        p.append("mode %r not in %s" % (fm["mode"], "|".join(MODES)))
+    tiers = scope_list(fm["verify_tiers"])
+    if not tiers or any(x not in CFG["tiers"] for x in tiers):
+        p.append("verify_tiers %r must be a non-empty comma list of %s" % (fm["verify_tiers"], "|".join(CFG["tiers"])))
+    for k in ("retry_budget", "retries_used"):
+        if not re.match(r"^\d+$", fm[k]):
+            p.append("%s must be a whole number" % k)
+    for k in ("created", "updated"):
+        if not re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", fm[k]):
+            p.append("%s must be an ISO UTC time" % k)
+    for tok in scope_list(fm["scope_paths"]):
+        err = scope_token_error(tok)
+        if err:
+            p.append(err)
+    for pair in scope_list(fm["verify_tier_results"]):
+        k, _, v = pair.partition("=")
+        if k not in CFG["tiers"] or v not in TIER_RESULTS:
+            p.append("verify_tier_results entry %r is not tier=PASSED|FAILED|INCOMPLETE|SCOPED" % pair)
+    for item in scope_list(fm["approvals_required"]):
+        if not ITEM_RE.match(item):
+            p.append("approvals_required item %r has invalid characters" % item)
+    if fm["status"] == "blocked" and fm["blocker"] in ("", "none"):
+        p.append("status blocked needs a blocker")
+    if not fm["blocker"]:
+        p.append("blocker must be `none` or a reason")
+    if "kind" in fm and fm["kind"] not in KINDS:
+        p.append("kind %r not in %s" % (fm["kind"], "|".join(KINDS)))
+    parent = fm.get("parent", "")
+    if parent and not ID_RE.match(parent):
+        p.append("parent %r does not match %s-<digits>" % (parent, CFG["prefix"]))
+    elif parent and parent == fm["id"]:
+        p.append("parent names the ticket itself")
+    deps = scope_list(fm.get("depends_on", ""))
+    for dep in deps:
+        if not ID_RE.match(dep):
+            p.append("depends_on entry %r does not match %s-<digits>" % (dep, CFG["prefix"]))
+        elif dep == fm["id"]:
+            p.append("depends_on names the ticket itself")
+    if len(set(deps)) != len(deps):
+        p.append("depends_on lists a ticket twice")
+    by, at = fm.get("claimed_by", ""), fm.get("claimed_at", "")
+    if bool(by) != bool(at):
+        p.append("claimed_by and claimed_at are set together or not at all")
+    if at and not ISO_RE.match(at):
+        p.append("claimed_at must be an ISO UTC time")
+    seen = set()
+    for line in t.sections["Acceptance criteria"]:
+        if not line.strip():
+            continue
+        m = AC_DONE.match(line) or AC_OPEN.match(line)
+        if not m:
+            p.append("acceptance criteria line is not `- [ ] ACn: text` or `- [x] ACn: text — evidence: ref`")
+            continue
+        n = int(m.group(1))
+        if n in seen:
+            p.append("AC%d appears twice" % n)
+        seen.add(n)
+    return p
+
+
+def render(t):
+    t.fm["updated"] = t.fm.get("updated") or now_iso()
+    out = ["---"] + [("%s: %s" % (k, t.fm[k])).rstrip() for k in FIELDS if k in t.fm] + [
+        "---", "# %s: %s" % (t.fm["id"], t.fm["title"]), ""]
+    for s in SECTIONS:
+        out.append("## " + s)
+        out.append("")
+        if t.sections[s]:
+            out.extend(t.sections[s])
+            out.append("")
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+# --------------------------------------------------------------------------- store
+
+class Store:
+    def __init__(self, root):
+        self.root = root
+        self.work = os.path.join(root, CFG["work"])
+        self.active = os.path.join(self.work, "active")
+        self.archive = os.path.join(self.work, "archive")
+        self.lock = os.path.join(self.work, ".lock")
+        self.held = False
+
+    def path_of(self, tid):
+        for d in (self.active, self.archive):
+            p = os.path.join(d, tid + ".md")
+            if os.path.isfile(p):
+                return p
+        return None
+
+    def rel(self, path):
+        return os.path.relpath(path, self.root).replace(os.sep, "/")
+
+    def load(self, tid):
+        if not ID_RE.match(tid or ""):
+            usage("ticket id %r must match %s-<digits>" % (tid, CFG["prefix"]))
+        p = self.path_of(tid)
+        if not p:
+            fail("%s: no such ticket in %s/active or archive" % (tid, CFG["work"]))
+        with open(p, encoding="utf-8") as f:
+            t = parse(f.read(), self.rel(p))
+        if t.id != tid:
+            fail("%s: id field %s does not match the file name" % (self.rel(p), t.id))
+        t.path = p
+        return t
+
+    def acquire(self):
+        os.makedirs(self.work, exist_ok=True)
+        for attempt in range(2):
+            try:
+                os.mkdir(self.lock)
+                self.held = True
+                return
+            except FileExistsError:
+                try:
+                    age = time.time() - os.stat(self.lock).st_mtime
+                except OSError:
+                    continue
+                if age > LOCK_STALE_SEC and attempt == 0:
+                    shutil.rmtree(self.lock, ignore_errors=True)
+                    continue
+                raise TsError(EXIT_LOCK, "lock busy: %s/.lock is held by another writer (%.0f s old; "
+                                         "stale after %d s)" % (CFG["work"], age, LOCK_STALE_SEC))
+        raise TsError(EXIT_LOCK, "lock busy: %s/.lock" % CFG["work"])
+
+    def release(self):
+        if self.held:
+            shutil.rmtree(self.lock, ignore_errors=True)
+            self.held = False
+
+    def write(self, t, dest=None):
+        if t.legacy or t.fm.get("mode") not in MODES:
+            adopt_legacy(self.root, t)  # a ticket written by the legacy tool gains mode and tier floor
+            t.legacy = False
+        text = render(t)
+        parse(text, self.rel(dest or t.path))  # never write a file we could not read back
+        dest = dest or t.path
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        tmp = os.path.join(os.path.dirname(dest), ".%s.tmp-%d" % (os.path.basename(dest), os.getpid()))
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dest)
+        t.path = dest
+
+    def files(self, which=("active", "archive")):
+        out = []
+        for name in which:
+            d = getattr(self, name)
+            if os.path.isdir(d):
+                for n in sorted(os.listdir(d)):
+                    out.append((name, os.path.join(d, n)))
+        return out
+
+    def tickets(self, which=("active", "archive"), tolerant=True):
+        """[(where, Ticket or None, path, error)] for every <P>-n.md file."""
+        out = []
+        for where, p in self.files(which):
+            n = os.path.basename(p)
+            if not ID_FILE_RE.match(n):
+                continue
+            try:
+                with open(p, encoding="utf-8") as f:
+                    t = parse(f.read(), self.rel(p))
+                t.path = p
+                out.append((where, t, p, None))
+            except TsError as e:
+                if not tolerant:
+                    raise
+                out.append((where, None, p, e.msg))
+        return sorted(out, key=lambda x: (x[0] != "active", _id_num(os.path.basename(x[2])[:-3])))
+
+    def regenerate_index(self):
+        rows = []
+        for where, t, p, err in self.tickets():
+            link = "%s/%s" % (where, os.path.basename(p))
+            tid = os.path.basename(p)[:-3]
+            if t is None:
+                rows.append("| [%s](%s) | INVALID | | | | | %s |" % (tid, link, where))
+                continue
+            f = t.fm
+            vr = f["verify_result"]
+            if f["verify_tier_results"]:
+                vr += " (%s)" % f["verify_tier_results"]
+            rows.append("| [%s](%s) | %s | %s | %s | %s | %s | %s |" % (
+                tid, link, _cell(f["title"]), f["status"], f["phase"], f["risk"], _cell(vr), where))
+        text = ("# Tickets\n\n"
+                "<!-- Generated by ticket-state — do not edit. -->\n"
+                "Generated by ticket-state — do not edit. Each ticket file is its "
+                "evidence record (acceptance criteria evidence, verification runs, approvals).\n\n"
+                "| Ticket | Title | Status | Phase | Risk | Verify | Where |\n"
+                "|---|---|---|---|---|---|---|\n" + "\n".join(rows) + ("\n" if rows else "") +
+                ("\n_No tickets yet._\n" if not rows else ""))
+        dest = os.path.join(self.work, "TICKETS.md")
+        tmp = dest + ".tmp-%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, dest)
+
+
+def _cell(s):
+    return (s or "").replace("|", "\\|")
+
+
+def _id_num(tid):
+    try:
+        return int(tid.rsplit("-", 1)[1])
+    except (IndexError, ValueError):
+        return 10 ** 12
+
+
+# --------------------------------------------------------------------------- gates
+
+def tier_results(fm):
+    out = {}
+    for pair in scope_list(fm["verify_tier_results"]):
+        k, _, v = pair.partition("=")
+        out[k] = v
+    return out
+
+
+def approved_items(t):
+    out = set()
+    for line in t.sections["Approvals"]:
+        m = re.match(r"^- \S+ APPROVED ([A-Za-z0-9._-]+): user said \".+\"(?: — reason: .+)?$", line)
+        if m:
+            out.add(m.group(1))
+    return out
+
+
+def tier_records(t):
+    """{tier: (run id, "<ref>@<tip>" or None, scoped ok)}: the verify run whose record line set each
+    tier's current result, the baseline that run accepted for it, and whether that run said the tier's
+    SCOPED result is acceptable (scoped-ok, #40) (Verification lines, oldest first)."""
+    state = {}
+    for line in t.sections["Verification"]:
+        m = RECORD_RE.match(line)
+        if not m:
+            continue
+        run = m.group(1)
+        if m.group(2) == "replaced":
+            state = {}
+        sm = SCOPED_OK_RE.search(line)
+        ok = set(sm.group(1).split()) if sm else set()
+        for pair in scope_list(m.group(3)):
+            k = pair.partition("=")[0]
+            state[k] = (run, None, k in ok)
+        for pair in (m.group(4) or "").split():
+            k, _, v = pair.partition("=")
+            if state.get(k, (None,))[0] == run:
+                state[k] = (run, v, state[k][2])
+    return state
+
+
+def tier_sources(t):
+    """{tier: (run id, "<ref>@<tip>" or None)}: tier_records without the scoped-ok flag."""
+    return {k: v[:2] for k, v in tier_records(t).items()}
+
+
+def tier_acceptance(root, t):
+    """({tier: why it is accepted}, {tier: why it is not}) for the FAILED and SCOPED tiers of the latest
+    verify."""
+    notes, problems = {}, {}
+    recs = tier_records(t)
+    src = {k: v[:2] for k, v in recs.items()}
+    waivers = {}
+    for line in t.sections["Approvals"]:
+        m = WAIVER_RE.match(line)
+        if m:
+            waivers.setdefault(m.group(1), []).append((m.group(4), m.group(3), m.group(2)))
+    for tier, res in tier_results(t.fm).items():
+        if res == "SCOPED":
+            if tier in recs and recs[tier][2]:
+                notes[tier] = ("tier %s SCOPED in verify run %s: a scoped check ran over the changed files only, "
+                               "and every scoped check of the tier sets scopedAcceptable" % (tier, recs[tier][0]))
+            else:
+                problems[tier] = ("tier %s is SCOPED, not a full pass (a check ran over the changed files only); "
+                                  "give the full check the time it needs (its timeout, verify.budgetSeconds), or, if "
+                                  "a scoped run is enough for this check, set scopedAcceptable: true on it in the "
+                                  "profile (owner's OK), then verify --ticket %s" % (tier, t.id))
+            continue
+        if res != "FAILED" or tier not in src:
+            continue
+        run, bl = src[tier]
+        mine = [w for w in waivers.get(tier, []) if w[0] == run]
+        if mine:
+            notes[tier] = ("tier %s FAILED, waived by the owner for verify run %s: reason: %s (user said \"%s\")"
+                           % (tier, run, mine[-1][1], mine[-1][2]))
+            continue
+        if bl:
+            ref, _, tip = bl.rpartition("@")
+            now, why = baselines.fetch_tip(root, ref)
+            rec = baselines.load(root, tier)
+            if why:
+                problems[tier] = ("tier %s FAILED; %s, so its baseline (%s@%s) cannot be confirmed current. "
+                                  "Restore fetch access and re-run done-check, or the owner may waive it: approve %s "
+                                  "%s%s --user-quote \"...\" --reason \"...\"" % (tier, why, ref, tip[:12], t.id,
+                                                                                WAIVE_PREFIX, tier))
+            elif now != tip:
+                problems[tier] = ("tier %s FAILED; its baseline is of %s@%s but %s is now at %s: re-record "
+                                  "(verify --baseline --tiers %s), then verify --ticket %s"
+                                  % (tier, ref, tip[:12], ref, (now or "nothing")[:12], tier, t.id))
+            elif rec is None or rec.get("ref") != ref or rec.get("tip") != tip:
+                problems[tier] = ("tier %s FAILED; no valid baseline record for %s@%s on this machine (missing, "
+                                  "or written or edited outside verify): verify --baseline --tiers %s, then "
+                                  "verify --ticket %s" % (tier, ref, tip[:12], tier, t.id))
+            else:
+                notes[tier] = ("tier %s FAILED exactly as on %s@%s (main-branch baseline: every failure known there, "
+                               "none naming a changed or scope file)" % (tier, ref, tip[:12]))
+        elif waivers.get(tier):
+            problems[tier] = ("tier %s FAILED; the owner's waiver is of an older verify run, ask again: "
+                              "approve %s %s%s --user-quote \"...\" --reason \"...\"" % (tier, t.id, WAIVE_PREFIX, tier))
+    return notes, problems
+
+
+def create_record(t):
+    """{"kind", "parent", "scope"} from the create record (the first Progress log line, CREATED_RE), or
+    None when the ticket has none (a ticket made before 0.4.0 or by hand). kind and parent arrived in
+    0.4.0 together with their `, kind X` / `, parent T-m` parts of that line, so a line without them,
+    or no line, means a task with no parent."""
+    first = next((ln for ln in t.sections["Progress log"] if ln.strip()), "")
+    m = CREATED_RE.match(first)
+    if not m:
+        return None
+    rec = {"kind": DEFAULT_KIND, "parent": "", "scope": []}
+    for part in m.group(1).split(", "):
+        key, _, value = part.partition(" ")
+        if key in ("kind", "parent"):
+            rec[key] = value.strip()
+        elif key == "scope":
+            rec["scope"] = scope_list(value)
+    return rec
+
+
+def recorded(t, key):
+    rec = create_record(t)
+    return rec[key] if rec else {"kind": DEFAULT_KIND, "parent": "", "scope": []}[key]
+
+
+def record_reasons(t):
+    """A frontmatter kind or parent that differs from the create record: only create writes them, so a
+    difference is a hand edit (one that could turn a task into a spec that skips verify and review)."""
+    out = []
+    for key, default in (("kind", DEFAULT_KIND), ("parent", "")):
+        have, want = t.fm.get(key) or default, recorded(t, key)
+        if have != want:
+            out.append("%s %s differs from the create record (%s); only create sets it (hand-edited?)"
+                       % (key, have or "(none)", want or "(none)"))
+    return out
+
+
+def ever_scoped(t):
+    """True when the ticket has scope_paths now, had them at create or had them at any `set scope_paths`
+    (the Progress log keeps each old and new value): such a ticket keeps the full task gate."""
+    if scope_list(t.fm["scope_paths"]) or recorded(t, "scope"):
+        return True
+    for line in t.sections["Progress log"]:
+        m = SET_SCOPE_RE.match(line)
+        if m and any(v.strip() not in ("", "(empty)") for v in m.groups()):
+            return True
+    return False
+
+
+def scope_dropped(old, new):
+    """The old scope tokens the new scope no longer covers (equal, or below a new token; `.` covers all)."""
+    news = [n.rstrip("/") for n in new]
+    if "." in news:
+        return []
+    return [o for o in old if not any(o.rstrip("/") == n or o.startswith(n + "/") for n in news if n)]
+
+
+def is_container(t):
+    """A spec or a map that never had a scope: it holds the spec text or the map, not code; its children
+    carry the code. Both the frontmatter and the create record must say spec or map. A spec or map that
+    has or ever had scope_paths is judged like a task (kind alone never skips verify)."""
+    return (t.fm.get("kind", DEFAULT_KIND) != DEFAULT_KIND and recorded(t, "kind") != DEFAULT_KIND
+            and not ever_scoped(t))
+
+
+def container_reasons(root, t):
+    """The done gate of a spec or map, without its children: no blocker, every listed approval, and in
+    strict mode the APPROVED plan line."""
+    reasons = ["blocker is set: %s" % t.fm["blocker"]] if t.fm["blocker"] != "none" else []
+    have = approved_items(t)
+    for item in scope_list(t.fm["approvals_required"]):
+        if item not in have:
+            reasons.append("approval %s has no APPROVED line" % item)
+    if modes_apply(t) and effective_mode(root, t) == "strict" and PLAN_ITEM not in have \
+            and PLAN_ITEM not in scope_list(t.fm["approvals_required"]):
+        reasons.append("mode strict: the plan has no APPROVED line (approve %s plan --user-quote \"...\")" % t.id)
+    return reasons
+
+
+def static_gate(root, t):
+    """Reasons the done gate fails, without the fingerprint comparison."""
+    if is_container(t):
+        return container_reasons(root, t)
+    fm, reasons = t.fm, []
+    notes, problems = tier_acceptance(root, t)
+    acs = t.acs()
+    if not acs:
+        reasons.append("no acceptance criteria")
+    for n, checked, _, ev in acs:
+        if not checked:
+            reasons.append("AC%d is not checked" % n)
+        elif not ev.strip():
+            reasons.append("AC%d has no evidence" % n)
+    got = tier_results(fm)
+    open_tiers = [k for k, v in got.items() if v != "PASSED"]
+    all_accepted = fm["verify_result"] in ("FAILED", "SCOPED") and open_tiers and all(k in notes for k in open_tiers)
+    if fm["verify_result"] != "PASSED" and not all_accepted:
+        reasons.append("verify_result is %s, not PASSED" % fm["verify_result"])
+    declared = scope_list(fm["verify_tiers"])
+    floor = tier_floor(root, scope_list(fm["scope_paths"])) if "mode" in fm else []
+    for tier in required_tiers(root, t):
+        if tier in notes:
+            continue
+        if tier in problems:
+            reasons.append(problems[tier])
+        elif got.get(tier) != "PASSED":
+            why = "" if tier in declared else " (tier floor for the scope)" if tier in floor else \
+                " (verify.modeTiers for mode %s)" % effective_mode(root, t)
+            reasons.append("tier %s is %s, not PASSED%s" % (tier, got.get(tier, "not run"), why))
+    if fm["blocker"] != "none":
+        reasons.append("blocker is set: %s" % fm["blocker"])
+    have = approved_items(t)
+    for item in scope_list(fm["approvals_required"]):
+        if item not in have:
+            reasons.append("approval %s has no APPROVED line" % item)
+    if modes_apply(t) and effective_mode(root, t) == "strict" and PLAN_ITEM not in have and PLAN_ITEM not in scope_list(fm["approvals_required"]):
+        reasons.append("mode strict: the plan has no APPROVED line (approve %s plan --user-quote \"...\")" % t.id)
+    reasons += mode_rule_reasons(root, t)
+    return reasons
+
+
+def verify_record_reasons(t, accepted=False):
+    """A PASSED verify (or a FAILED one with accepted tiers) must match the last line record-verify
+    wrote (a hand edit is refused)."""
+    fm = t.fm
+    if fm["verify_result"] != "PASSED" and not accepted:
+        return []
+    last = None
+    for line in t.sections["Verification"]:
+        m = VERIFY_LINE_RE.match(line)
+        if m:
+            last = m
+    if last is None:
+        return ["verify_result PASSED has no Verification record; re-run verify --ticket %s" % t.id]
+    if (last.group(1) != fm["verify_run_id"] or last.group(3) != fm["verify_result"]
+            or not fm["verify_fingerprint"].startswith(last.group(2))):
+        return ["the verify fields do not match the last Verification record (hand-edited?); "
+                "re-run verify --ticket %s" % t.id]
+    return []
+
+
+def ticket_event(store, t, event, reason=None):
+    """One stats ticket_event (never raises; stats.record drops anything not allowlisted)."""
+    fields = {"event": event, "mode": t.fm.get("mode") or "lean"}
+    if reason:
+        fields["reason"] = reason
+    try:
+        stats.record("ticket_event", root=store.root, **fields)
+    except Exception:
+        pass
+
+
+def mark_session(store, t):
+    """Mark t as this Claude Code session's ticket for the status line's cost (stats.
+    note_session_ticket: env CLAUDE_CODE_SESSION_ID, stored hashed in the plugin data folder;
+    nothing when the session id is unset or the stats switch is off). Never raises."""
+    try:
+        stats.note_session_ticket(store.root, t.id)
+    except Exception:
+        pass
+
+
+def gate(store, t):
+    record = record_reasons(t)
+    if is_container(t):
+        # a spec or map is done when no child is still open (each child passed its own gate or was
+        # abandoned); a child is one whose frontmatter or create record names it as parent
+        kids = ["child %s is %s (close or abandon it first)" % (c.id, c.fm["status"])
+                for _, c, _, _ in store.tickets(("active", "archive"))
+                if c is not None and t.id in (c.fm.get("parent"), recorded(c, "parent"))
+                and c.fm["status"] not in CLOSED]
+        return record + container_reasons(store.root, t) + kids
+    reasons = record + static_gate(store.root, t)
+    reasons += verify_record_reasons(t, accepted=bool(tier_acceptance(store.root, t)[0]))
+    if not t.fm["verify_fingerprint"]:
+        reasons.append("no verify_fingerprint recorded")
+    else:
+        cur = fingerprint(store.root, scope_list(t.fm["scope_paths"]))
+        if cur != t.fm["verify_fingerprint"]:
+            proof = merged_proof(store.root, t, time.monotonic() + merge_budget(MERGE_GATE_BUDGET))
+            if proof:
+                # the verified content landed on a main branch: later changes belong to later
+                # tickets; the reviews must still be of the content that was verified
+                MERGED[t.id] = proof
+                return reasons + review_reasons(store.root, t, t.fm["verify_fingerprint"])
+            reasons.append("tree changed since the last verify (fingerprint %s… now %s…); re-run verify --ticket %s"
+                           % (t.fm["verify_fingerprint"][:19], cur[:19], t.id))
+        reasons += review_reasons(store.root, t, cur)
+    return reasons
+
+
+def needed_reviewers(root, t):
+    need = ["code-reviewer"]
+    if not modes_apply(t):
+        return need + (["security-reviewer"] if t.fm["risk"] == "high" else [])
+    mode = effective_mode(root, t)
+    if mode in ("standard", "strict"):
+        need.append("verifier")
+    if mode == "strict" or t.fm["risk"] == "high":
+        need.append("security-reviewer")
+    return need + [name for name, modes in CFG["reviewers"] if mode in modes]
+
+
+def review_reasons(root, t, cur):
+    fm = t.fm
+    if fm["created"][:10] < CFG["review_from"] or not ever_scoped(t):
+        return []
+    last = {}
+    for line in t.sections["Evidence"]:
+        m = REVIEW_RE.match(line)
+        if m:
+            last[m.group(2)] = (m.group(3), m.group(4))
+    out = list(CFG["reviewer_problems"])
+    for who in needed_reviewers(root, t):
+        ok = "PASS" if who == "verifier" else "no-blocking"
+        if who not in last:
+            out.append("no recorded %s review; run an independent review, then: review %s --reviewer %s" % (who, t.id, who))
+        elif last[who][0] != ok:
+            out.append("latest %s review is %s, not %s" % (who, last[who][0], ok) if who == "verifier"
+                       else "latest %s review has blocking findings open" % who)
+        elif last[who][1] != cur:
+            out.append("%s review is of an older tree; fix, re-verify and re-review (round 2)" % who)
+    return out
+
+
+def demote_if_needed(root, t):
+    if t.fm["status"] == "done-pending" and static_gate(root, t):
+        t.fm["status"] = "active"
+        t.add("Progress log", "status done-pending → active (the done gate no longer holds)")
+
+
+# --------------------------------------------------------------------------- dependencies and claims
+
+def deps_of(t):
+    return scope_list(t.fm.get("depends_on", ""))
+
+
+def set_deps(t, deps):
+    if deps:
+        t.fm["depends_on"] = ",".join(deps)
+    else:
+        t.fm.pop("depends_on", None)
+
+
+def drop_claim(t):
+    t.fm.pop("claimed_by", None)
+    t.fm.pop("claimed_at", None)
+
+
+def parse_iso(value):
+    """An aware UTC datetime of a `YYYY-MM-DDTHH:MM:SSZ` stamp, or None."""
+    try:
+        return datetime.datetime.strptime(value or "", "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def claim_info(t, ownership, hours):
+    """{by, at, mine, stale, age_h} of the ticket's claim; by is "" when unclaimed."""
+    by, at = t.fm.get("claimed_by", ""), t.fm.get("claimed_at", "")
+    if not by:
+        return {"by": "", "at": "", "mine": False, "stale": False, "age_h": 0.0}
+    when = parse_iso(at)
+    age = (datetime.datetime.now(datetime.timezone.utc) - when).total_seconds() / 3600.0 if when else float(hours)
+    return {"by": by, "at": at, "mine": ownership.names_me(by), "stale": age >= hours, "age_h": max(age, 0.0)}
+
+
+def ticket_index(store):
+    """{id: Ticket or None (unreadable)} over active and archive."""
+    out = {}
+    for where, t, p, err in store.tickets(tolerant=True):
+        out[os.path.basename(p)[:-3]] = t
+    return out
+
+
+def dep_graph(index):
+    return {tid: deps_of(t) for tid, t in index.items() if t is not None}
+
+
+def dep_path(graph, start, goal):
+    """A dependency path start → … → goal, or None."""
+    stack, seen = [(start, [start])], set()
+    while stack:
+        node, path = stack.pop()
+        if node == goal:
+            return path
+        if node in seen:
+            continue
+        seen.add(node)
+        for nxt in graph.get(node, []):
+            stack.append((nxt, path + [nxt]))
+    return None
+
+
+def find_cycles(graph):
+    """Every distinct dependency cycle as [a, b, …, a]."""
+    color, cycles, seen = {}, [], set()
+    for root in sorted(graph):
+        if root in color:
+            continue
+        color[root] = 1
+        stack = [(root, iter(graph.get(root, [])))]
+        while stack:
+            node, it = stack[-1]
+            nxt = next(it, None)
+            if nxt is None:
+                color[node] = 2
+                stack.pop()
+                continue
+            if color.get(nxt) == 1:
+                path = [n for n, _ in stack]
+                cyc = path[path.index(nxt):] + [nxt]
+                key = frozenset(cyc)
+                if key not in seen:
+                    seen.add(key)
+                    cycles.append(cyc)
+            elif nxt not in color and nxt in graph:
+                color[nxt] = 1
+                stack.append((nxt, iter(graph.get(nxt, []))))
+    return cycles
+
+
+def dep_states(t, index):
+    """[(dep id, status or 'missing' / 'invalid')] for the ticket's dependencies."""
+    out = []
+    for dep in deps_of(t):
+        if dep not in index:
+            out.append((dep, "missing"))
+        elif index[dep] is None:
+            out.append((dep, "invalid"))
+        else:
+            out.append((dep, index[dep].fm["status"]))
+    return out
+
+
+def profile_stale_hours():
+    """The profile's tickets.claimStaleHours (a number above 0; profile.load puts the default
+    back on a bad value), else CLAIM_STALE_HOURS."""
+    sect = (CFG.get("prof") or {}).get("tickets")
+    val = sect.get("claimStaleHours") if isinstance(sect, dict) else None
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and 0 < val < float("inf"):
+        return val
+    return CLAIM_STALE_HOURS
+
+
+def stale_hours(a):
+    hours = profile_stale_hours() if a.stale_hours is None else a.stale_hours
+    if hours <= 0:
+        usage("--stale-hours must be above 0")
+    return hours
+
+
+def _reason(text, label):
+    text = (text or "").strip()
+    if not text:
+        fail("%s needs --reason with why (it is logged)" % label)
+    check_value("--reason", text)
+    if REVIEW_FORGE_RE.search(text):
+        fail("--reason looks like a review record")
+    return text
+
+
+# --------------------------------------------------------------------------- commands
+
+def require_open(t, what):
+    if t.fm["status"] in CLOSED:
+        fail("%s is %s; %s is not allowed on a closed ticket" % (t.id, t.fm["status"], what))
+
+
+def _check_tiers(value, flag):
+    tiers = scope_list(value)
+    if not tiers or any(x not in CFG["tiers"] for x in tiers):
+        usage("%s must be a comma list of %s" % (flag, "|".join(CFG["tiers"])))
+    return tiers
+
+
+def cmd_create(store, a):
+    tid = a.id
+    if not ID_RE.match(tid):
+        usage("ticket id %r must match %s-<digits>" % (tid, CFG["prefix"]))
+    if store.path_of(tid):
+        fail("%s already exists" % tid)
+    elsewhere = id_taken_elsewhere(store.root, tid)
+    if elsewhere:
+        fail("%s already exists in %s; pick another id (`ticket-state next-id` prints a free one)" % (tid, elsewhere))
+    if a.risk not in RISKS:
+        usage("--risk must be one of %s" % "|".join(RISKS))
+    if a.mode and a.mode not in MODES:
+        usage("--mode must be one of %s" % "|".join(MODES))
+    if a.kind not in KINDS:
+        usage("--kind must be one of %s" % "|".join(KINDS))
+    if a.parent is not None:
+        if not ID_RE.match(a.parent):
+            usage("--parent %r must match %s-<digits>" % (a.parent, CFG["prefix"]))
+        if a.parent == tid:
+            usage("--parent names the ticket itself")
+        if not store.path_of(a.parent):
+            fail("--parent %s: no such ticket in %s/active or archive" % (a.parent, CFG["work"]))
+    tiers = _check_tiers(a.tiers, "--tiers")
+    for label, v in (("--title", a.title), ("--objective", a.objective), ("--owner", a.owner),
+                     ("--next", a.next), ("--scope", a.scope)):
+        check_value(label, v)
+    for v in a.ac or []:
+        check_value("--ac", v)
+        if not ac_text(v):
+            fail("--ac: empty text")
+        refuse_req_marker(ac_text(v))
+    if not a.title.strip():
+        fail("--title: empty")
+    if a.objective and a.objective.lstrip().startswith("#"):
+        fail("--objective: must not start with #")
+    for tok in scope_list(a.scope):
+        err = scope_token_error(tok)
+        if err:
+            fail("--scope: " + err)
+    scope = scope_list(a.scope)
+    computed = computed_mode(store.root, scope)
+    if a.mode and MODES.index(a.mode) < MODES.index(computed):
+        fail("--mode %s is lower than %s, the profile's mode for this scope; modes are raise-only" % (a.mode, computed))
+    mode = mode_max(a.mode or "lean", computed)
+    floor = tier_floor(store.root, scope)
+    tiers = ordered_tiers(set(tiers) | set(floor))
+    if profile.modes_apply(CFG["prof"] or {}, now_iso()):
+        tiers = ordered_tiers(set(tiers) | set(mode_tiers(mode)))
+    owner = (a.owner or "").strip()
+    if not owner:
+        names = my_identity(store.root)
+        owner = names[0] if names else ""
+        check_value("owner", owner)
+    ts = now_iso()
+    fm = {k: "" for k in FIELDS if k not in LINK_FIELDS}
+    fm.update(schema=SCHEMA, id=tid, title=a.title.strip(), status="active", phase="intake", risk=a.risk,
+              mode=mode, owner=owner, created=ts, updated=ts, scope_paths=",".join(scope),
+              verify_tiers=",".join(tiers), retry_budget="3", retries_used="0", verify_result="none",
+              blocker="none", next_action=(a.next or "").strip())
+    if a.kind != DEFAULT_KIND:
+        fm["kind"] = a.kind
+    if a.parent:
+        fm["parent"] = a.parent
+    sections = {s: [] for s in SECTIONS}
+    if a.objective:
+        sections["Objective"] = [a.objective.strip()]
+    sections["Acceptance criteria"] = ["- [ ] AC%d: %s" % (i, ac_text(v)) for i, v in enumerate(a.ac or [], 1)]
+    t = Ticket(fm, sections)
+    t.add("Progress log", "created (risk %s, tiers %s, mode %s%s%s%s)" % (
+        a.risk, fm["verify_tiers"], mode, ", kind %s" % a.kind if a.kind != DEFAULT_KIND else "",
+        ", parent %s" % a.parent if a.parent else "", ", scope %s" % fm["scope_paths"] if scope else ""), ts)
+    add_required_criteria(store.root, t)
+    store.write(t, os.path.join(store.active, tid + ".md"))
+    mark_session(store, t)
+    ticket_event(store, t, "created")
+    print("created %s" % store.rel(t.path))
+
+
+ID_STYLES = ("timestamp", "sequential")
+TIMESTAMP_DIGITS = 14  # an id with this many digits or more is a timestamp id, never a sequence number
+
+
+def next_sequential(store):
+    """<prefix>-<n>: one above the highest sequential id in active and archive of this checkout and of
+    the other worktrees (zero padding kept), then the first one free on every branch and worktree."""
+    top, width = 0, 0
+    for base in [store.root] + other_worktrees(store.root):
+        for d in ("active", "archive"):
+            try:
+                names = os.listdir(os.path.join(base, CFG["work"], d))
+            except OSError:
+                continue
+            for n in names:
+                if not ID_FILE_RE.match(n):
+                    continue
+                digits = n[len(CFG["prefix"]) + 1:-3]
+                if len(digits) < TIMESTAMP_DIGITS and int(digits) >= top:
+                    top, width = int(digits), max(len(digits), width if int(digits) == top else 0)
+    n = top + 1
+    tid = "%s-%s" % (CFG["prefix"], str(n).zfill(width))
+    while store.path_of(tid) or id_taken_elsewhere(store.root, tid):
+        n += 1
+        tid = "%s-%s" % (CFG["prefix"], str(n).zfill(width))
+    return tid
+
+
+def cmd_next_id(store, a):
+    style = ((CFG["prof"] or {}).get("tickets") or {}).get("idStyle", "timestamp")
+    if style == "sequential":
+        print(next_sequential(store))
+        return
+    if style not in ID_STYLES:
+        print("ticket-state: tickets.idStyle %r is not %s; using timestamp ids" % (style, "|".join(ID_STYLES)),
+              file=sys.stderr)
+    base = datetime.datetime.now().strftime(CFG["prefix"] + "-%Y%m%d%H%M%S")
+    tid, n = base, 1
+    while store.path_of(tid) or id_taken_elsewhere(store.root, tid):
+        n += 1
+        tid = "%s%02d" % (base, n)
+    print(tid)
+
+
+def cmd_show(store, a):
+    t = store.load(a.id)
+    if a.field == "required_tiers":
+        print(",".join(required_tiers(store.root, t)))
+        return
+    if a.field:
+        if a.field not in FIELDS:
+            usage("unknown field %s" % a.field)
+        if a.field == "mode" and t.fm.get("mode") not in MODES:
+            print(effective_mode(store.root, t))
+            return
+        if a.field == "kind":
+            print(t.fm.get("kind") or DEFAULT_KIND)
+            return
+        print(t.fm.get(a.field, ""))
+        return
+    with open(t.path, encoding="utf-8") as f:
+        sys.stdout.write(f.read())
+
+
+TRANSITIONS = {
+    "active": {"blocked", "awaiting-approval", "verifying", "done-pending", "done", "abandoned"},
+    "blocked": {"abandoned"},  # → active only through clear-blocker
+    "awaiting-approval": {"active", "blocked", "verifying", "done-pending", "done", "abandoned"},
+    "verifying": {"active", "blocked", "awaiting-approval", "done-pending", "done", "abandoned"},
+    "done-pending": {"active", "blocked", "awaiting-approval", "verifying", "done", "abandoned"},
+    "done": {"abandoned"},
+    "abandoned": set(),
+}
+
+
+def cmd_set(store, a):
+    pairs = []
+    for kv in a.pairs:
+        if "=" not in kv:
+            usage("expected key=value, got %r" % kv)
+        k, _, v = kv.partition("=")
+        if k not in FIELDS:
+            usage("unknown key %s" % k)
+        if k == "blocker":
+            tid = a.id if ID_RE.match(a.id or "") else "%s-n" % CFG["prefix"]
+            fail("blocker cannot be set directly: `ticket-state append %s blocker TEXT` sets one, "
+                 "`ticket-state clear-blocker %s --note \"why it is gone\"` clears it" % (tid, tid))
+        if k not in SETTABLE:
+            fail("%s cannot be set directly (settable: %s)" % (k, ", ".join(SETTABLE)))
+        check_value(k, v)
+        pairs.append((k, v.strip()))
+    if a.user_quote is not None:
+        check_value("--user-quote", a.user_quote)
+    t = store.load(a.id)
+    tiers_touched = False
+    mode_before = t.fm.get("mode") or ""
+    events = []
+    for k, v in pairs:
+        old = t.fm.get(k, "")
+        if k == "mode":
+            old = effective_mode(store.root, t)
+        if old == v:
+            continue
+        if t.fm["status"] in CLOSED and k not in CLOSED_SETTABLE:
+            fail("%s is %s; only %s can change" % (t.id, t.fm["status"], ", ".join(CLOSED_SETTABLE)))
+        if k == "title" and not v:
+            fail("title: empty")
+        if k == "phase":
+            if v not in PHASES:
+                fail("phase %r not in %s" % (v, "|".join(PHASES)))
+            if v == "archive":
+                fail("phase archive is set by the archive command")
+            if v in PLAN_STOP_PHASES and modes_apply(t) and effective_mode(store.root, t) == "strict" \
+                    and PLAN_ITEM not in approved_items(t):
+                fail("mode strict: phase %s needs the owner's go on the plan first: "
+                     "approve %s plan --user-quote \"<owner's words>\"" % (v, t.id))
+        if k == "risk":
+            if v not in RISKS:
+                fail("risk %r not in %s" % (v, "|".join(RISKS)))
+            if RISKS.index(v) < RISKS.index(old):
+                if not (a.user_quote or "").strip():
+                    fail("lowering risk %s → %s needs --user-quote with the owner's words" % (old, v))
+                t.add("Approvals", "RISK %s → %s: user said \"%s\"" % (old, v, a.user_quote.strip()))
+        if k == "mode":
+            if v not in MODES:
+                fail("mode %r not in %s" % (v, "|".join(MODES)))
+            if MODES.index(v) < MODES.index(old):
+                fail("mode %s → %s refused: modes are raise-only" % (old, v))
+        if k == "verify_tiers":
+            tiers = scope_list(v)
+            if not tiers or any(x not in CFG["tiers"] for x in tiers):
+                fail("verify_tiers must be a comma list of %s" % "|".join(CFG["tiers"]))
+            v = ",".join(ordered_tiers(tiers))
+            tiers_touched = True
+        if k == "scope_paths":
+            for tok in scope_list(v):
+                err = scope_token_error(tok)
+                if err:
+                    fail(err)
+            v = ",".join(scope_list(v))
+            dropped = scope_dropped(scope_list(old), scope_list(v))
+            if dropped:
+                if not (a.user_quote or "").strip():
+                    fail("narrowing scope_paths %s → %s (drops %s) needs --user-quote with the owner's words"
+                         % (old, v or "(empty)", ",".join(dropped)))
+                t.add("Approvals", "SCOPE %s → %s: user said \"%s\"" % (old, v or "(empty)", _quote(a.user_quote)))
+            tiers_touched = True
+        if k == "approvals_required":
+            for item in scope_list(v):
+                if not ITEM_RE.match(item):
+                    fail("approvals_required item %r: letters, digits, . _ - only" % item)
+            v = ",".join(scope_list(v))
+        if k == "status":
+            if v not in STATUSES:
+                fail("status %r not in %s" % (v, "|".join(STATUSES)))
+            if old == "blocked" and v == "active":
+                fail("blocked → active only through clear-blocker")
+            if v not in TRANSITIONS[old]:
+                fail("status %s → %s is not allowed" % (old, v))
+            if v == "blocked" and t.fm["blocker"] == "none":
+                fail("status blocked needs a blocker: append %s blocker \"...\" first" % t.id)
+            if v in ("done", "done-pending"):
+                reasons = gate(store, t)
+                if reasons:
+                    fail("status %s refused, the done gate fails: %s" % (v, "; ".join(reasons)))
+            if v == "done":
+                events.append("done")
+            elif old == "done":
+                events.append("reopened")
+        t.fm[k] = v
+        t.add("Progress log", "set %s: %s → %s" % (k, old or "(empty)", v or "(empty)"))
+        if k == "status" and v in CLOSED and t.fm.get("claimed_by"):
+            t.add("Progress log", "claim by %s released (ticket %s)" % (t.fm["claimed_by"], v))
+            drop_claim(t)
+    if t.fm["status"] not in CLOSED and not t.legacy:  # a legacy ticket is adopted by Store.write
+        new_mode = effective_mode(store.root, t)
+        if t.fm.get("mode") in MODES and new_mode != t.fm["mode"]:
+            t.add("Progress log", "mode %s → %s (profile modes globs for the scope)" % (t.fm["mode"], new_mode))
+        t.fm["mode"] = new_mode
+        raise_tiers(store.root, t, floor=tiers_touched)
+        add_required_criteria(store.root, t)
+    t.fm["updated"] = now_iso()
+    store.write(t)
+    if any(k == "phase" for k, _ in pairs):
+        mark_session(store, t)
+    if mode_before in MODES and t.fm.get("mode") in MODES and t.fm["mode"] != mode_before:
+        events.insert(0, "mode")
+    for event in events:
+        ticket_event(store, t, event)
+    print("updated %s" % t.id)
+
+
+AC_LABEL_RE = re.compile(r"^\s*AC\s*\d+\b\s*[:.)\-\u2013\u2014]?\s*", re.I)
+
+
+def ac_text(text):
+    """The AC text without a leading "AC<n>" label the caller typed ("AC1: x", "ac2) x", "AC3 x"):
+    the tool numbers criteria by position, so a typed label would show twice ("AC1: AC1: x")."""
+    return AC_LABEL_RE.sub("", text or "", count=1).strip()
+
+
+def cmd_add_ac(store, a):
+    check_value("text", a.text)
+    if not ac_text(a.text):
+        fail("AC text is empty")
+    refuse_req_marker(ac_text(a.text))
+    t = store.load(a.id)
+    require_open(t, "add-ac")
+    n = max([x[0] for x in t.acs()] or [0]) + 1
+    t.sections["Acceptance criteria"].append("- [ ] AC%d: %s" % (n, ac_text(a.text)))
+    t.add("Progress log", "added AC%d" % n)
+    demote_if_needed(store.root, t)
+    t.fm["updated"] = now_iso()
+    store.write(t)
+    print("added AC%d to %s" % (n, t.id))
+
+
+def _ac_index(t, label):
+    m = re.match(r"^AC(\d+)$", label or "")
+    if not m:
+        usage("expected AC<k>, got %r" % label)
+    n = int(m.group(1))
+    for i, line in enumerate(t.sections["Acceptance criteria"]):
+        mm = AC_DONE.match(line) or AC_OPEN.match(line)
+        if mm and int(mm.group(1)) == n:
+            return i, n
+    fail("%s has no AC%d" % (t.id, n))
+
+
+def cmd_check_ac(store, a):
+    ev = (a.evidence or "").strip()
+    if not ev:
+        fail("check-ac needs --evidence with a non-empty reference (command + result, file, PR, run id)")
+    check_value("--evidence", ev)
+    t = store.load(a.id)
+    require_open(t, "check-ac")
+    i, n = _ac_index(t, a.ac)
+    line = t.sections["Acceptance criteria"][i]
+    m = AC_OPEN.match(line)
+    done = None if m else AC_DONE.match(line)   # already checked: the new evidence replaces the old
+    text = m.group(2) if m else done.group(2)
+    req = REQ_RE.match(text)
+    if req and BARE_NA_RE.match(ev):
+        fail("AC%d is the required criterion %s: a not-applicable answer needs its reason: "
+             "--evidence \"n/a: <reason>\"" % (n, req.group(1)))
+    t.sections["Acceptance criteria"][i] = "- [x] AC%d: %s — evidence: %s" % (n, text, ev)
+    t.add("Progress log", "checked AC%d" % n if m else "re-checked AC%d; earlier evidence: %s" % (n, done.group(3)))
+    t.fm["updated"] = now_iso()
+    store.write(t)
+    print("checked AC%d on %s" % (n, t.id))
+
+
+APPEND_TO = {"progress": "Progress log", "evidence": "Evidence", "blocker": "Blockers", "plan": "Plan"}
+
+
+def append_refusal(text):
+    """Why an append line is refused (None = it may be written): one line, no secret, no local path
+    (check_value), and nothing that imitates a review record or the create record."""
+    check_value("text", text)
+    if REVIEW_FORGE_RE.search(text):
+        return "text looks like a review record; only `ticket-state review` writes those lines"
+    if CREATED_FORGE_RE.match(text):
+        return "text looks like the create record; only `ticket-state create` writes that line"
+    return None
+
+
+def append_file_lines(path):
+    """The non-blank lines of --file (trailing spaces dropped, indentation kept), each checked like
+    inline text; one refused line refuses the whole file."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read()
+    except (OSError, UnicodeDecodeError) as e:
+        fail("append --file: cannot read %s (%s)" % (os.path.basename(path), e.__class__.__name__))
+    lines = []
+    for n, line in enumerate(raw.splitlines(), 1):
+        line = line.rstrip()
+        if not line.strip():
+            continue
+        try:
+            why = append_refusal(line)
+        except TsError as e:
+            fail("append --file: line %d: %s" % (n, e.msg))
+        if why:
+            fail("append --file: line %d: %s" % (n, why))
+        lines.append(line)
+    if not lines:
+        fail("append --file: the file has no text")
+    return lines
+
+
+def cmd_append(store, a):
+    if a.kind not in APPEND_TO:
+        usage("append kind must be one of %s" % "|".join(APPEND_TO))
+    if (a.text is None) == (a.file is None):
+        usage("append takes TEXT or --file PATH, not both and not neither")
+    if a.file is not None:
+        if a.kind == "blocker":
+            usage("append: a blocker takes one line of TEXT, not --file")
+        lines = append_file_lines(a.file)
+    else:
+        text = a.text.strip()
+        if not text:
+            fail("append: empty text")
+        why = append_refusal(text)
+        if why:
+            fail("append: " + why)
+        lines = [text]
+    t = store.load(a.id)
+    if t.fm["status"] in CLOSED and a.kind == "blocker":
+        fail("%s is %s; no new blocker on a closed ticket" % (t.id, t.fm["status"]))
+    ts = now_iso()
+    for line in lines:
+        t.add(APPEND_TO[a.kind], line, ts)
+    if a.kind == "blocker":
+        t.fm["blocker"] = lines[0]
+    t.fm["updated"] = now_iso()
+    store.write(t)
+    first = lines[0]
+    if a.kind in ("evidence", "progress"):
+        if first.startswith("REPRODUCED:"):
+            ticket_event(store, t, "reproduced")
+        elif first.startswith("ASSUMPTIONS:"):
+            ticket_event(store, t, "grilled")
+    if a.file is not None:
+        print("appended %d %s lines to %s" % (len(lines), a.kind, t.id))
+    else:
+        print("appended %s to %s" % (a.kind, t.id))
+
+
+def cmd_clear_blocker(store, a):
+    if a.note:
+        check_value("--note", a.note)
+    t = store.load(a.id)
+    if t.fm["blocker"] == "none":
+        fail("%s has no blocker" % t.id)
+    old = t.fm["blocker"]
+    t.fm["blocker"] = "none"
+    t.add("Blockers", "CLEARED: %s%s" % (old, (" — " + a.note.strip()) if a.note else ""))
+    if t.fm["status"] == "blocked":
+        t.fm["status"] = "active"
+        t.add("Progress log", "status blocked → active (blocker cleared)")
+    t.fm["updated"] = now_iso()
+    store.write(t)
+    print("cleared blocker on %s" % t.id)
+
+
+def _quote(q):
+    q = (q or "").strip()
+    if not q:
+        fail("--user-quote with the owner's own words is required")
+    check_value("--user-quote", q)
+    if '"' in q:
+        q = q.replace('"', "'")
+    return q
+
+
+def cmd_approve(store, a):
+    if not ITEM_RE.match(a.item or ""):
+        usage("approval item must be letters, digits, . _ - only")
+    waive = a.item.startswith(WAIVE_PREFIX)
+    if a.reason is not None and not waive:
+        usage("--reason goes with a %s<tier> waiver only" % WAIVE_PREFIX)
+    q = _quote(a.user_quote)
+    t = store.load(a.id)
+    if waive:
+        line = waiver_line(store, t, a.item[len(WAIVE_PREFIX):], a.reason, q)
+        t.add("Approvals", line)
+        t.fm["updated"] = now_iso()
+        store.write(t)
+        print("approved %s on %s (this verify run only; done-check shows the reason)" % (a.item, t.id))
+        return
+    t.add("Approvals", "APPROVED %s: user said \"%s\"" % (a.item, q))
+    t.fm["updated"] = now_iso()
+    store.write(t)
+    print("approved %s on %s" % (a.item, t.id))
+
+
+def waiver_line(store, t, tier, reason, q):
+    """The Approvals line of an owner waiver of FAILED tier `tier` for the run that recorded it."""
+    if tier not in CFG["tiers"]:
+        usage("%s%s: %s is not a configured tier (%s)" % (WAIVE_PREFIX, tier, tier, ", ".join(CFG["tiers"])))
+    reason = " ".join((reason or "").split())
+    if not reason:
+        fail("a waiver needs --reason: why the failing tier may be left as it is (e.g. red on the main branch)")
+    check_value("--reason", reason)
+    require_open(t, "a waiver")
+    res = tier_results(t.fm).get(tier)
+    src = tier_sources(t).get(tier)
+    if res != "FAILED" or not src:
+        fail("nothing to waive: tier %s is %s in the latest verify of %s; a waiver covers a tier that FAILED "
+             "(run verify --ticket %s first; INCOMPLETE means a check could not run)" % (tier, res or "not run", t.id, t.id))
+    return "APPROVED %s%s: user said \"%s\" — reason: %s (verify run %s, tier %s FAILED)" % (
+        WAIVE_PREFIX, tier, q, reason.replace('"', "'"), src[0], tier)
+
+
+def cmd_review(store, a):
+    known = REVIEWERS + [name for name, _ in CFG["reviewers"]]
+    who = a.reviewer
+    if who not in known and ":" in who and who.split(":", 1)[1] in known:
+        who = who.split(":", 1)[1]  # a plugin agent name: harness:code-reviewer → code-reviewer
+    if who not in known:
+        usage("--reviewer must be one of %s (a plugin prefix such as harness: is dropped)" % "|".join(known))
+    allowed = VERIFIER_VERDICTS if who == "verifier" else REVIEW_VERDICTS
+    said = (a.verdict or "").lower()
+    if who != "verifier":
+        said = VERDICT_ALIASES.get(said, said)
+    verdict = {v.lower(): v for v in allowed}.get(said)
+    if verdict is None:
+        usage("--verdict for %s must be one of %s" % (who, "|".join(allowed)))
+    a.reviewer, a.verdict = who, verdict  # the stored form stays canonical
+    if a.round < 1:
+        usage("--round must be 1 or more")
+    findings = (a.findings or "").strip()
+    if not findings:
+        fail("review: --findings is required (say 'none' when the reviewer found nothing blocking)")
+    check_value("--findings", findings)
+    t = store.load(a.id)
+    require_open(t, "review")
+    fp = fingerprint(store.root, scope_list(t.fm["scope_paths"]))
+    kind = "verification" if a.reviewer == "verifier" else "code-review"
+    t.add("Evidence", "%s round %d by %s: verdict=%s fingerprint=%s findings: %s"
+          % (kind, a.round, a.reviewer, a.verdict, fp, findings))
+    t.fm["updated"] = now_iso()
+    store.write(t)
+    print("recorded %s review round %d (%s) on %s" % (a.reviewer, a.round, a.verdict, t.id))
+
+
+def _worst(results):
+    if "FAILED" in results:
+        return "FAILED"
+    if any(r not in ("PASSED", "SCOPED") for r in results) or not results:
+        return "INCOMPLETE"
+    return "SCOPED" if "SCOPED" in results else "PASSED"
+
+
+def cmd_record_verify(store, a):
+    run_env = os.environ.get("HARNESS_VERIFY_RUN", "")
+    if not a.run_id or run_env != a.run_id:
+        fail("record-verify is written only by `verify --ticket` (HARNESS_VERIFY_RUN does not "
+             "match --run-id); run: verify --ticket %s" % a.id)
+    if a.result not in TIER_RESULTS:
+        usage("--result must be PASSED|FAILED|INCOMPLETE|SCOPED")
+    if not re.match(r"^sha256:[0-9a-f]{64}$", a.fingerprint or ""):
+        usage("--fingerprint must be sha256:<64 hex>")
+    if not re.match(r"^([0-9a-f]{7,40}|none)$", a.head or ""):
+        usage("--head must be a commit sha or none")
+    if a.tree_changed not in ("yes", "no"):
+        usage("--tree-changed must be yes or no")
+    if not re.match(r"^\S+$", a.run_id):
+        usage("--run-id must be one token")
+    incoming = {}
+    for pair in scope_list(a.tiers):
+        k, _, v = pair.partition("=")
+        if k not in CFG["tiers"] or v not in TIER_RESULTS:
+            usage("--tiers entry %r must be tier=PASSED|FAILED|INCOMPLETE|SCOPED" % pair)
+        incoming[k] = v
+    if not incoming:
+        usage("--tiers needs at least one tier=result")
+    for label, v in (("--command", a.command), ("--run-id", a.run_id)):
+        check_value(label, v)
+    accepted = []
+    for pair in scope_list(a.baseline):
+        k, _, v = pair.partition("=")
+        ref, _, tip = v.rpartition("@")
+        if incoming.get(k) != "FAILED" or not baselines.REF_RE.match(ref) or not baselines.SHA_RE.match(tip):
+            usage("--baseline entry %r must be <tier that FAILED in --tiers>=<ref>@<40-hex sha>" % pair)
+        accepted.append("%s=%s@%s" % (k, ref, tip))
+    flaky = scope_list(a.flaky)
+    for item in flaky:
+        if item.partition("/")[0] not in incoming or not item.partition("/")[2]:
+            usage("--flaky entry %r must be <tier in --tiers>/<check name>" % item)
+        check_value("--flaky", item)
+    scoped_ok = scope_list(a.scoped_ok)
+    for k in scoped_ok:
+        if incoming.get(k) != "SCOPED":
+            usage("--scoped-ok entry %r must be a tier recorded SCOPED in --tiers" % k)
+    t = store.load(a.id)
+    require_open(t, "record-verify")
+    fm = t.fm
+    if fm["verify_fingerprint"] == a.fingerprint and a.tree_changed == "no":
+        merged = tier_results(fm)
+        merged.update(incoming)
+        how = "merged"
+    else:
+        merged, how = dict(incoming), "replaced"
+    overall = _worst(list(merged.values()))
+    order = ["PASSED", "SCOPED", "INCOMPLETE", "FAILED"]
+    if order.index(a.result) > order.index(overall):
+        overall = a.result
+    fm["verify_result"] = overall
+    fm["verify_tier_results"] = ",".join("%s=%s" % (k, merged[k]) for k in CFG["tiers"] if k in merged)
+    fm["verify_fingerprint"] = a.fingerprint
+    fm["verify_at"] = now_iso()
+    fm["verify_head"] = a.head
+    fm["verify_command"] = (a.command or "").strip()
+    fm["verify_run_id"] = a.run_id
+    t.add("Verification", "run %s %s: reported %s (%s)%s, tree_changed=%s%s, head %s, fingerprint %s… → verify_result %s"
+          % (a.run_id, how, a.result, ",".join("%s=%s" % kv for kv in incoming.items()),
+             ", baseline " + " ".join(accepted) if accepted else "", a.tree_changed,
+             ", scoped-ok " + " ".join(scoped_ok) if scoped_ok else "",
+             a.head[:10], a.fingerprint[:19], overall))
+    for item in flaky:
+        t.add("Evidence", "FLAKY: verify run %s: %s FAILED in the run and PASSED alone on a re-run (flaky under "
+              "load, not counted as a failure of this change)" % (a.run_id, item))
+    demote_if_needed(store.root, t)
+    fm["updated"] = now_iso()
+    store.write(t)
+    print("recorded verify %s on %s (%s)" % (overall, t.id, how))
+
+
+def cmd_done_check(store, a):
+    t = store.load(a.id)
+    reasons = gate(store, t)
+    for note in tier_acceptance(store.root, t)[0].values():
+        print("done-check %s: ACCEPTED: %s" % (t.id, note))
+    for r in reasons:
+        print("done-check %s: FAIL: %s" % (t.id, r))
+    if reasons:
+        ticket_event(store, t, "done_check_fail")
+        return EXIT_FAIL
+    if t.id in MERGED:
+        label, sha = MERGED[t.id]
+        print("done-check %s: PASS (merged: the verified content is in %s at %s)" % (t.id, label, sha[:10]))
+    else:
+        print("done-check %s: PASS" % t.id)
+    return EXIT_OK
+
+
+def cmd_merged(store, a):
+    """Open tickets (mine unless --all) whose verified content is in a main branch and whose
+    done-check passes. --apply sets each one done (the merge is the proof the gate needs); with
+    --all it closes only my own tickets unless --others is given. Without --apply it reads only
+    (main() takes no write lock)."""
+    if a.others and not (a.all and a.apply):
+        usage("--others needs --all and --apply")
+    ownership = Ownership(store.root)
+    rows = []
+    for where, t, p, err in store.tickets(("active",)):
+        if t is None or t.fm["status"] in CLOSED or t.fm["status"] == "blocked" or not t.fm["verify_fingerprint"]:
+            continue
+        mine = ownership.is_mine(t.fm)
+        if not a.all and not mine:
+            continue
+        if gate(store, t):
+            continue
+        proof = MERGED.get(t.id) or merged_proof(store.root, t, time.monotonic() + merge_budget(MERGE_LIST_BUDGET))
+        if not proof:
+            continue
+        label, sha = proof
+        closes = a.apply and (mine or a.others)
+        rows.append({"id": t.id, "status": t.fm["status"], "branch": label, "commit": sha[:10],
+                     "title": t.fm["title"], "mine": mine, "closed": bool(closes)})
+        if closes:
+            old = t.fm["status"]
+            t.fm["status"] = "done"
+            t.fm["updated"] = now_iso()
+            t.add("Progress log", "status %s → done: the verified content landed in %s at %s (ticket-state merged)"
+                  % (old, label, sha[:10]))
+            if t.fm.get("claimed_by"):
+                t.add("Progress log", "claim by %s released (ticket done)" % t.fm["claimed_by"])
+                drop_claim(t)
+            store.write(t)
+            ticket_event(store, t, "done")
+    if a.json:
+        print(json.dumps(rows, indent=2))
+    else:
+        for r in rows:
+            note = " (set done)" if r["closed"] else (" (not yours: add --others to close it)" if a.apply else "")
+            print("%s %s → %s at %s%s — %s" % (r["id"], r["status"], r["branch"], r["commit"], note, r["title"]))
+        if not rows:
+            print("no merged tickets")
+    if MERGE_UNKNOWN:
+        print("not checked (out of time, not proven merged): %s" % ", ".join(sorted(MERGE_UNKNOWN)),
+              file=sys.stderr)
+    return EXIT_OK
+
+
+def cmd_archive(store, a):
+    t = store.load(a.id)
+    if t.fm["status"] not in CLOSED:
+        fail("%s is %s; only done or abandoned tickets are archived" % (t.id, t.fm["status"]))
+    if os.path.dirname(t.path) == store.archive:
+        fail("%s is already archived" % t.id)
+    dest = os.path.join(store.archive, t.id + ".md")
+    if os.path.exists(dest):
+        fail("%s already exists" % store.rel(dest))
+    src = t.path
+    t.fm["phase"] = "archive"
+    t.add("Progress log", "archived")
+    t.fm["updated"] = now_iso()
+    store.write(t, dest)
+    os.remove(src)
+    print("archived %s → %s" % (t.id, store.rel(dest)))
+
+
+def _parent_filter(a):
+    if a.parent is not None and not ID_RE.match(a.parent):
+        usage("--parent %r must match %s-<digits>" % (a.parent, CFG["prefix"]))
+
+
+def cmd_list(store, a):
+    _parent_filter(a)
+    which = ("active", "archive") if a.all else ("active",)
+    ownership = Ownership(store.root) if a.mine else None
+    rows, bad = [], 0
+    for where, t, p, err in store.tickets(which):
+        if t is None:
+            bad += 1
+            print("INVALID %s" % err, file=sys.stderr)
+            continue
+        f = t.fm
+        if ownership and not ownership.is_mine(f):
+            continue
+        if a.parent and f.get("parent", "") != a.parent:
+            continue
+        rows.append({"id": f["id"], "status": f["status"], "phase": f["phase"], "risk": f["risk"],
+                     "title": f["title"], "next_action": f["next_action"], "verify_result": f["verify_result"],
+                     "verify_tiers": scope_list(f["verify_tiers"]), "depends_on": deps_of(t),
+                     "claimed_by": f.get("claimed_by", ""), "claimed_at": f.get("claimed_at", ""),
+                     "kind": f.get("kind") or DEFAULT_KIND, "parent": f.get("parent", "")})
+    if a.json:
+        print(json.dumps(rows, indent=2))
+    else:
+        for r in rows:
+            print("%s %s/%s risk=%s verify=%s %s — next: %s%s" % (
+                r["id"], r["status"], r["phase"], r["risk"], r["verify_result"], r["title"],
+                r["next_action"] or "-", _claim_text(r)))
+        if not rows:
+            print("no tickets")
+    return EXIT_FAIL if bad else EXIT_OK
+
+
+def cmd_summary(store, a):
+    try:
+        items = store.tickets(("active",))
+        others = 0
+        if not a.all_owners:
+            ownership = Ownership(store.root)
+            mine = [item for item in items if item[1] is None or ownership.is_mine(item[1].fm)]
+            others = len(items) - len(mine)
+            items = mine
+    except Exception as e:  # summary never fails the session-start hook
+        print("ticket-state: summary unavailable (%s)" % e.__class__.__name__)
+        return EXIT_OK
+    shown = 0
+    for where, t, p, err in items:
+        if shown >= a.max:
+            break
+        shown += 1
+        if t is None:
+            print("%s INVALID (run ticket-state validate)" % os.path.basename(p)[:-3])
+            continue
+        f = t.fm
+        extra = " blocker: %s" % f["blocker"] if f["blocker"] != "none" else ""
+        extra += _claim_text(f)
+        print("%s %s/%s risk=%s verify=%s next: %s%s" % (f["id"], f["status"], f["phase"], f["risk"],
+                                                        f["verify_result"], f["next_action"] or "-", extra))
+    if len(items) > shown:
+        print("… and %d more (ticket-state list%s)" % (len(items) - shown, "" if a.all_owners else " --mine"))
+    if not items:
+        print("no active tickets" if a.all_owners or not others else "no active tickets of yours")
+    if others:
+        print("%d active tickets of other developers hidden (summary --all-owners)" % others)
+    return EXIT_OK
+
+
+def in_ci():
+    return os.environ.get("CI", "").strip().lower() not in ("", "0", "false", "no")
+
+
+class _Mine:
+    """validate --mine: a ticket is mine when I own it (Ownership) or have claimed it. A file that does
+    not parse is judged by its loose `owner:` / `claimed_by:` frontmatter lines."""
+
+    def __init__(self, root):
+        self.own = Ownership(root)
+
+    def owns(self, tid, t, text):
+        if t is not None:
+            fm = t.fm
+        else:
+            head = text.split("\n# ", 1)[0]
+            fm = {"id": tid}
+            for k in ("owner", "claimed_by"):
+                m = re.search(r"^%s:[ \t]*(.*)$" % k, head, re.M)
+                if m:
+                    fm[k] = m.group(1).strip()
+        if fm.get("claimed_by") and self.own.names_me(fm["claimed_by"]):
+            return True
+        return self.own.is_mine(fm)
+
+
+def cmd_validate(store, a):
+    problems, warns, count = [], [], 0
+    graph = {}
+    legacy = 0
+    if a.mine and (a.all or a.id):
+        usage("validate --mine checks only my tickets; it takes no ticket id and no --all")
+    if a.mine and in_ci():
+        print("validate --mine: skipped in CI (CI is set); each developer's own run checks their tickets")
+        return EXIT_OK
+    mine = _Mine(store.root) if a.mine else None
+    if a.id and a.id != "--all":
+        t = store.load(a.id)
+        problems += ["%s: %s" % (store.rel(t.path), r) for r in record_reasons(t)]
+        count = 1
+    else:
+        ids = {}
+        globs = legacy_globs()
+        known, others, mine_ids = set(), {}, set()  # --mine: every ticket id, every parsed graph, mine
+        for where, p in store.files():
+            n = os.path.basename(p)
+            if n.startswith("."):  # .gitkeep and other dot files; a leftover temp file still warns
+                if ".tmp-" in n and mine is None:
+                    warns.append("%s: leftover temp file" % store.rel(p))
+                continue
+            if not ID_FILE_RE.match(n) and any(hookio.glob_match("%s/%s" % (where, n), g) for g in globs):
+                if mine is None:
+                    legacy += 1  # read-only history (tickets.legacyGlob): never parsed or written
+                continue
+            if not ID_FILE_RE.match(n):
+                if mine is None:
+                    problems.append("%s: stray file (only %s-<n>.md belongs in %s)"
+                                    % (store.rel(p), CFG["prefix"], where))
+                continue
+            tid = n[:-3]
+            if mine is not None:
+                known.add(tid)
+                with open(p, encoding="utf-8") as f:
+                    text = f.read()
+                try:
+                    parsed = parse(text, store.rel(p))
+                except TsError:
+                    parsed = None
+                if parsed is not None:
+                    others[tid] = deps_of(parsed)
+                if not mine.owns(tid, parsed, text):
+                    continue
+                mine_ids.add(tid)
+            count += 1
+            if tid in ids:
+                problems.append("%s: also in %s" % (store.rel(p), ids[tid]))
+            ids[tid] = where
+            try:
+                with open(p, encoding="utf-8") as f:
+                    t = parse(f.read(), store.rel(p))
+                if t.id != tid:
+                    problems.append("%s: id field %s does not match the file name" % (store.rel(p), t.id))
+                if where == "archive" and t.fm["status"] not in CLOSED:
+                    problems.append("%s: archived but status %s" % (store.rel(p), t.fm["status"]))
+                problems += ["%s: %s" % (store.rel(p), r) for r in record_reasons(t)]
+                graph[tid] = deps_of(t)
+            except TsError as e:
+                problems.append(e.msg)
+        for tid in sorted(graph, key=_id_num):
+            for dep in graph[tid]:
+                if dep not in ids and dep not in known:
+                    warns.append("%s depends on %s, which is not in %s/active or archive" % (tid, dep, CFG["work"]))
+        for cyc in find_cycles(dict(others, **graph) if mine else graph):
+            if mine and not set(cyc) & mine_ids:
+                continue
+            problems.append("dependency cycle: %s (depend %s --on %s --remove breaks it)"
+                            % (" → ".join(cyc), cyc[0], cyc[1]))
+    for w in CFG["exclude_warnings"] + warns:
+        print("WARN %s" % w)
+    for p in problems:
+        print("ERROR %s" % p)
+    if legacy:
+        print("INFO %d legacy file(s) kept as read-only history (tickets.legacyGlob)" % legacy)
+    print("validate: %d ticket file(s), %d problem(s)" % (count, len(problems)))
+    return EXIT_FAIL if problems else EXIT_OK
+
+
+def legacy_globs():
+    value = ((CFG["prof"] or {}).get("tickets") or {}).get("legacyGlob")
+    values = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+    return [g for g in values if isinstance(g, str) and g.strip()]
+
+
+def cmd_fingerprint(store, a):
+    specs = []
+    if a.scope:
+        t = store.load(a.scope)
+        specs = scope_list(t.fm["scope_paths"])
+    print(fingerprint(store.root, specs))
+    return EXIT_OK
+
+
+def cmd_depend(store, a):
+    targets = []
+    for value in a.on:
+        for dep in scope_list(value):
+            if not ID_RE.match(dep):
+                usage("--on %r must match %s-<digits>" % (dep, CFG["prefix"]))
+            if dep not in targets:
+                targets.append(dep)
+    if not targets:
+        usage("--on needs at least one ticket id")
+    t = store.load(a.id)
+    require_open(t, "depend")
+    deps = deps_of(t)
+    if a.remove:
+        for dep in targets:
+            if dep not in deps:
+                fail("%s does not depend on %s" % (t.id, dep))
+        set_deps(t, [d for d in deps if d not in targets])
+        t.add("Progress log", "dependency removed: %s" % ", ".join(targets))
+        what = "removed"
+    else:
+        new = [d for d in targets if d not in deps]
+        if t.id in new:
+            fail("%s cannot depend on itself" % t.id)
+        if not new:
+            fail("%s already depends on %s" % (t.id, ", ".join(targets)))
+        index = ticket_index(store)
+        graph = dep_graph(index)
+        graph[t.id] = deps + new
+        for dep in new:
+            path = dep_path(graph, dep, t.id)
+            if path:
+                fail("dependency cycle refused: %s" % " → ".join([t.id] + path))
+        for dep in new:
+            if dep not in index:
+                print("WARN %s: no ticket %s in %s/active or archive (another branch?); recorded anyway"
+                      % (t.id, dep, CFG["work"]), file=sys.stderr)
+        set_deps(t, deps + new)
+        t.add("Progress log", "depends on %s" % ", ".join(new))
+        what = "added"
+    t.fm["updated"] = now_iso()
+    store.write(t)
+    print("dependency %s on %s; depends_on: %s" % (what, t.id, t.fm.get("depends_on") or "none"))
+
+
+def cmd_claim(store, a):
+    hours = stale_hours(a)
+    names = my_identity(store.root)
+    if not names:
+        fail("no identity to claim with: set git user.name or ticket_owner in .claude/switches.local.json")
+    me = names[0]
+    check_value("claimed_by", me)
+    reason = _reason(a.reason, "claim --force") if a.force else None
+    t = store.load(a.id)
+    require_open(t, "claim")
+    info = claim_info(t, Ownership(store.root), hours)
+    if not info["by"]:
+        t.add("Progress log", "claimed by %s" % me)
+    elif info["mine"]:
+        t.add("Progress log", "claim refreshed by %s" % me)
+    elif info["stale"]:
+        t.add("Progress log", "stale claim by %s (claimed %s, %.1f h ago; stale after %g h) taken over by %s%s"
+              % (info["by"], info["at"], info["age_h"], hours, me, (": " + reason) if reason else ""))
+    elif not a.force:
+        fail("%s is claimed by %s since %s (%.1f h ago; stale after %g h). Ask them to release it, or: "
+             "claim %s --force --reason \"...\"" % (t.id, info["by"], info["at"], info["age_h"], hours, t.id))
+    else:
+        t.add("Progress log", "claim taken over from %s (claimed %s, %.1f h ago) by %s with --force: %s"
+              % (info["by"], info["at"], info["age_h"], me, reason))
+    t.fm["claimed_by"] = me
+    t.fm["claimed_at"] = now_iso()
+    t.fm["updated"] = t.fm["claimed_at"]
+    store.write(t)
+    open_deps = []
+    if deps_of(t):
+        open_deps = ["%s (%s)" % (d, s) for d, s in dep_states(t, ticket_index(store)) if s != "done"]
+    if open_deps:
+        print("WARN %s depends on unfinished tickets: %s" % (t.id, ", ".join(open_deps)), file=sys.stderr)
+    print("claimed %s as %s" % (t.id, me))
+
+
+def cmd_release(store, a):
+    reason = _reason(a.reason, "release --force") if a.force else None
+    t = store.load(a.id)
+    by = t.fm.get("claimed_by", "")
+    if not by:
+        fail("%s is not claimed" % t.id)
+    names = my_identity(store.root)
+    if Ownership(store.root).names_me(by):
+        t.add("Progress log", "claim by %s released" % by)
+    elif not a.force:
+        fail("%s is claimed by %s, not you; release --force --reason \"...\" to free it" % (t.id, by))
+    else:
+        t.add("Progress log", "claim by %s released by %s with --force: %s"
+              % (by, names[0] if names else "(unknown)", reason))
+    drop_claim(t)
+    t.fm["updated"] = now_iso()
+    store.write(t)
+    print("released %s" % t.id)
+
+
+def _claim_text(fm):
+    """` claimed: NAME` from the frontmatter only (summary runs inside the session-start hook)."""
+    return " claimed: %s" % fm["claimed_by"] if fm.get("claimed_by") else ""
+
+
+def cmd_ready(store, a):
+    _parent_filter(a)
+    hours = stale_hours(a)
+    ownership = Ownership(store.root)
+    index = ticket_index(store)
+    rows = []
+    for where, t, p, err in store.tickets(("active",)):
+        if t is None or t.fm["status"] != "active":
+            continue
+        if a.parent and t.fm.get("parent", "") != a.parent:
+            continue
+        if any(state != "done" for _, state in dep_states(t, index)):
+            continue
+        info = claim_info(t, ownership, hours)
+        if info["by"] and not info["mine"] and not info["stale"]:
+            continue
+        if not a.all and not (info["mine"] or ownership.is_mine(t.fm)):
+            continue
+        f = t.fm
+        rows.append({"id": f["id"], "title": f["title"], "status": f["status"], "phase": f["phase"],
+                     "risk": f["risk"], "mode": effective_mode(store.root, t), "owner": f["owner"],
+                     "created": f["created"], "depends_on": deps_of(t), "claimed_by": info["by"],
+                     "claimed_at": info["at"], "claim_stale": info["stale"], "next_action": f["next_action"],
+                     "kind": f.get("kind") or DEFAULT_KIND, "parent": f.get("parent", "")})
+    rows.sort(key=lambda r: (-RISKS.index(r["risk"]), -MODES.index(r["mode"]) if r["mode"] in MODES else 0,
+                             r["created"], _id_num(r["id"])))
+    if a.json:
+        print(json.dumps(rows, indent=2))
+        return EXIT_OK
+    for r in rows:
+        claim = ""
+        if r["claimed_by"]:
+            claim = " %sclaimed: %s" % ("stale " if r["claim_stale"] else "", r["claimed_by"])
+        print("%s risk=%s mode=%s %s/%s%s %s — next: %s" % (r["id"], r["risk"], r["mode"], r["status"], r["phase"],
+                                                           claim, r["title"], r["next_action"] or "-"))
+    if not rows:
+        print("nothing ready%s" % ("" if a.all else " for you (ready --all for every owner)"))
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------- CLI
+
+WRITERS = {"create", "set", "update", "add-ac", "check-ac", "append", "clear-blocker", "approve", "record-verify",
+           "review", "archive", "depend", "claim", "release"}
+
+
+class _Parser(argparse.ArgumentParser):
+    """No abbreviated flags (--user for --user-quote): a guard reading the command could misplace
+    a value as the approval item."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        kwargs.setdefault("formatter_class", argparse.RawDescriptionHelpFormatter)
+        super().__init__(*args, **kwargs)
+
+    def error(self, message):
+        raise TsError(EXIT_USAGE, message)
+
+
+# One full, correct line per subcommand: printed after a usage error (exit 2) and in its --help.
+# Each T-<digits> becomes the profile's prefix. The verify-recording subcommand has none: only `verify --ticket` runs it.
+EXAMPLES = {
+    "next-id": "ticket-state next-id",
+    "create": 'ticket-state create T-12 --title "Fix the login redirect" --risk medium --scope src/auth '
+              '--ac "the redirect keeps the query string"',
+    "show": "ticket-state show T-12 --field status",
+    "set": "ticket-state set T-12 status=verifying phase=verify",
+    "update": "ticket-state update T-12 next_action=re-run-verify",
+    "add-ac": 'ticket-state add-ac T-12 "the error names the field"',
+    "check-ac": 'ticket-state check-ac T-12 AC1 --evidence "tests/test_login.py passed"',
+    "append": 'ticket-state append T-12 progress "reproduced on a clean checkout"',
+    "clear-blocker": 'ticket-state clear-blocker T-12 --note "the missing tool is installed"',
+    "approve": 'ticket-state approve T-12 plan --user-quote "yes, go ahead"',
+    "review": 'ticket-state review T-12 --reviewer code-reviewer --round 1 --verdict no-blocking --findings "none"',
+    "done-check": "ticket-state done-check T-12",
+    "archive": "ticket-state archive T-12",
+    "merged": "ticket-state merged --json",
+    "list": "ticket-state list --mine --json",
+    "summary": "ticket-state summary --max 8",
+    "validate": "ticket-state validate --all",
+    "fingerprint": "ticket-state fingerprint --scope T-12",
+    "depend": "ticket-state depend T-12 --on T-10,T-11",
+    "claim": "ticket-state claim T-12",
+    "release": "ticket-state release T-12",
+    "ready": "ticket-state ready --mine",
+}
+NO_EXAMPLE = {"record-verify": "verify --ticket T-12   (it runs the checks and records the result itself)"}
+
+
+def example(cmd, prefix=None):
+    line = EXAMPLES.get(cmd) or NO_EXAMPLE.get(cmd)
+    return re.sub(r"(?<![A-Za-z0-9])T-(?=\d)", (prefix or "T") + "-", line) if line else None
+
+
+def _commands_text():
+    """The Commands block of this file's docstring (the top-level --help epilog)."""
+    doc = __doc__ or ""
+    i, j = doc.find("Commands:"), doc.find("\nExit:")
+    return doc[i:j].rstrip() if i >= 0 and j > i else ""
+
+
+VERDICT_HELP = ("no-blocking|blocking-open for code-reviewer, security-reviewer and tickets.reviewers names "
+                "(APPROVE and WARNING are stored as no-blocking, BLOCK as blocking-open); "
+                "PASS|FAIL|PARTIAL for verifier; any case (the canonical form is stored)")
+
+
+def build_parser():
+    ap = _Parser(prog="ticket-state", description="The only writer of the ticket state files.",
+                 epilog=_commands_text())
+    sub = ap.add_subparsers(dest="cmd", parser_class=_Parser, metavar="COMMAND")
+
+    def cmd(name, desc):
+        return sub.add_parser(name, help=desc, description=desc, epilog="example: " + example(name))
+
+    p = cmd("create", "Create an active ticket (mode and verify tiers are raised to the profile's).")
+    p.add_argument("id", help="<prefix>-<digits>, e.g. T-12 (`next-id` prints a free one)")
+    p.add_argument("--title", required=True, help="one line")
+    p.add_argument("--risk", default="medium", help="low|medium|high (default medium)")
+    p.add_argument("--tiers", default="harness", help="comma list of verify tiers: harness,app,db or a profile tier")
+    p.add_argument("--scope", default="", help="comma list of repo-relative paths (no leading /, no ..)")
+    p.add_argument("--objective", default="", help="one line, not starting with #")
+    p.add_argument("--ac", action="append", help="an acceptance criterion; repeat for each (becomes AC1, AC2, ...)")
+    p.add_argument("--owner", default="", help="default: my identity (ticket_owner switch, else git user)")
+    p.add_argument("--next", default="", help="the next action, one line")
+    p.add_argument("--mode", default="", help="lean|standard|strict; raise-only over the profile's mode")
+    p.add_argument("--kind", default=DEFAULT_KIND, help="spec|map|task (default task): a spec holds the spec "
+                                                        "text, a map a wayfinder map")
+    p.add_argument("--parent", default=None, metavar="T-m", help="the parent ticket (a spec or map); it must exist")
+    cmd("next-id", "Print a free ticket id: a timestamp id, or <prefix>-<highest n + 1> with profile "
+                   "tickets.idStyle \"sequential\".")
+    p = cmd("show", "Print a ticket file, or one field.")
+    p.add_argument("id", help="T-n")
+    p.add_argument("--field", help="a frontmatter key, or required_tiers")
+    for name in ("set", "update"):
+        p = cmd(name, "Set frontmatter fields (`update` is an alias of `set`).")
+        p.add_argument("id", help="T-n")
+        p.add_argument("pairs", nargs="+", metavar="key=value",
+                       help="settable: %s; the blocker: append ... blocker / clear-blocker" % ", ".join(SETTABLE))
+        p.add_argument("--user-quote", help="the owner's own words; needed to lower risk or narrow scope_paths")
+    p = cmd("add-ac", "Add an acceptance criterion.")
+    p.add_argument("id", help="T-n")
+    p.add_argument("text", help="one line")
+    p = cmd("check-ac", "Check an acceptance criterion with its evidence (again on a checked one: the new evidence "
+                        "replaces it; the old stays in the Progress log).")
+    p.add_argument("id", help="T-n")
+    p.add_argument("ac", metavar="AC<k>", help="AC<k>, e.g. AC1 (not a bare number)")
+    p.add_argument("--evidence", default="", help="required: a test, command result or file reference; "
+                                                  "\"n/a: <reason>\" for a required criterion that does not apply")
+    p = cmd("append", "Append a line to a section (blocker also sets the blocker field), or with --file a "
+                      "multi-line block, each non-blank line stored as its own entry.")
+    p.add_argument("id", help="T-n")
+    p.add_argument("kind", help="progress|evidence|blocker|plan")
+    p.add_argument("text", nargs="?", default=None, help="one line (or use --file)")
+    p.add_argument("--file", default=None, metavar="PATH",
+                   help="a text file: each non-blank line is appended as its own entry, in order, after the "
+                        "same checks as TEXT; one refused line refuses the file (not for blocker)")
+    p = cmd("clear-blocker", "Clear the blocker (blocked goes back to active).")
+    p.add_argument("id", help="T-n")
+    p.add_argument("--note", help="optional: why the blocker is gone (kept in the Blockers section)")
+    p = cmd("approve", "Record the owner's approval of an item (plan = the strict-mode plan stop) or a waiver "
+                       "of a FAILED tier (waive-<tier>, this verify run only).")
+    p.add_argument("id", help="T-n")
+    p.add_argument("item", help="plan, waive-<tier>, or another item of letters, digits, . _ -")
+    p.add_argument("--user-quote", default="", help="required: the owner's own words")
+    p.add_argument("--reason", default=None, help="only with a waive-<tier> item (required there): why the failing "
+                                                  "tier may stay as it is")
+    p = cmd("record-verify", "Record a verify run. Refused unless $HARNESS_VERIFY_RUN equals --run-id: only "
+                             "`verify --ticket` runs it.")
+    p.add_argument("id", help="T-n")
+    p.add_argument("--result", required=True, help="PASSED|FAILED|INCOMPLETE|SCOPED")
+    p.add_argument("--tiers", required=True, help="tier=PASSED|FAILED|INCOMPLETE|SCOPED,...")
+    p.add_argument("--fingerprint", required=True, help="sha256:<hex> of the scope")
+    p.add_argument("--head", required=True, help="the commit SHA, or none")
+    p.add_argument("--command", required=True, help="the verify command line")
+    p.add_argument("--run-id", required=True, help="equal to $HARNESS_VERIFY_RUN")
+    p.add_argument("--tree-changed", default="no", help="yes|no")
+    p.add_argument("--baseline", default="", help="tier=<ref>@<sha>,...")
+    p.add_argument("--flaky", default="", help="tier/check,...")
+    p.add_argument("--scoped-ok", default="", help="tier,...: SCOPED tiers whose scoped checks all set "
+                                                   "scopedAcceptable (done-check accepts them)")
+    p = cmd("review", "Record an independent review in Evidence with the scope fingerprint; done-check reads "
+                      "the latest per reviewer.")
+    p.add_argument("id", help="T-n")
+    p.add_argument("--reviewer", required=True, help="code-reviewer|security-reviewer|verifier, or a name the "
+                                                     "profile's tickets.reviewers lists; a plugin prefix (harness:) "
+                                                     "is dropped")
+    p.add_argument("--round", type=int, default=1, metavar="N", help="an integer, 1 or more (default 1); the next "
+                                                                     "round after a fix")
+    p.add_argument("--verdict", required=True, help=VERDICT_HELP)
+    p.add_argument("--findings", default="", help="required: one line; 'none' when nothing blocks")
+    p = cmd("done-check", "Exit 0 when the ticket may be called done, else 1 with one line per reason.")
+    p.add_argument("id", help="T-n")
+    p = cmd("archive", "Move a done or abandoned ticket to the archive.")
+    p.add_argument("id", help="T-n")
+    p = cmd("merged", "List my open tickets whose verified content is already on a main branch (git only, a "
+                      "time budget per ticket; read-only, no lock); --apply sets each one done when done-check "
+                      "passes.")
+    p.add_argument("--all", action="store_true", help="every owner's tickets (--apply still closes only mine)")
+    p.add_argument("--json", action="store_true", help="JSON rows")
+    p.add_argument("--apply", action="store_true", help="close the merged tickets whose done-check passes")
+    p.add_argument("--others", action="store_true", help="with --all --apply: close other owners' tickets too")
+    p = cmd("list", "List tickets.")
+    p.add_argument("--json", action="store_true", help="JSON rows")
+    p.add_argument("--all", action="store_true", help="include the archive")
+    p.add_argument("--mine", action="store_true", help="only tickets I own")
+    p.add_argument("--parent", default=None, metavar="T-m", help="only the children of this ticket")
+    p = cmd("summary", "Short summary of my active tickets (session start).")
+    p.add_argument("--max", type=int, default=8, help="an integer (default 8)")
+    p.add_argument("--all-owners", action="store_true", help="every owner's tickets")
+    p = cmd("validate", "Check ticket files: one ticket, --all, or --mine.")
+    p.add_argument("id", nargs="?", help="T-n (default: every ticket file)")
+    p.add_argument("--all", action="store_true", help="every ticket file in active and archive")
+    p.add_argument("--mine", action="store_true", help="only the tickets I own or have claimed; skipped when the "
+                                                       "CI environment variable is set")
+    p = cmd("fingerprint", "Print the fingerprint of the tree, or of a ticket's scope.")
+    p.add_argument("--scope", metavar="T-n", help="T-n: that ticket's scope_paths")
+    p = cmd("depend", "Add or remove dependencies (a cycle is refused).")
+    p.add_argument("id", help="T-n")
+    p.add_argument("--on", action="append", required=True, metavar="T-m[,T-k]", help="T-m[,T-k]; repeatable")
+    p.add_argument("--remove", action="store_true", help="remove these dependencies")
+    for name in ("claim", "release"):
+        p = cmd(name, "Claim a ticket for me." if name == "claim" else "Release my claim.")
+        p.add_argument("id", help="T-n")
+        p.add_argument("--force", action="store_true", help="take over or release another developer's claim")
+        p.add_argument("--reason", default="", help="required with --force")
+        if name == "claim":
+            p.add_argument("--stale-hours", type=float, help="a number of hours above 0 (default: profile "
+                                                             "tickets.claimStaleHours, else 24)")
+    p = cmd("ready", "Tickets ready to start.")
+    who = p.add_mutually_exclusive_group()
+    who.add_argument("--mine", action="store_true", help="owned or claimed by me (the default)")
+    who.add_argument("--all", action="store_true", help="every owner")
+    p.add_argument("--parent", default=None, metavar="T-m", help="only the children of this ticket")
+    p.add_argument("--json", action="store_true", help="JSON rows")
+    p.add_argument("--stale-hours", type=float, help="a number of hours above 0")
+    return ap
+
+
+HANDLERS = {"next-id": cmd_next_id, "create": cmd_create, "show": cmd_show, "set": cmd_set,
+            "update": cmd_set, "add-ac": cmd_add_ac, "check-ac": cmd_check_ac,
+            "append": cmd_append, "clear-blocker": cmd_clear_blocker, "approve": cmd_approve,
+            "review": cmd_review, "record-verify": cmd_record_verify, "done-check": cmd_done_check, "merged": cmd_merged,
+            "archive": cmd_archive, "list": cmd_list, "summary": cmd_summary, "validate": cmd_validate,
+            "fingerprint": cmd_fingerprint, "depend": cmd_depend, "claim": cmd_claim, "release": cmd_release,
+            "ready": cmd_ready}
+
+
+def _usage_example(argv):
+    """`example: ...` for the subcommand of argv (the first non-option word), or None."""
+    words = [w for w in (sys.argv[1:] if argv is None else argv) if not w.startswith("-")]
+    if not words or words[0] not in EXAMPLES and words[0] not in NO_EXAMPLE:
+        return None
+    prefix = CFG["prefix"] if CFG["prof"] is not None else None
+    if prefix is None:
+        try:
+            prefix = str(profile.load(find_root()).get("ticketPrefix") or "T").strip() or "T"
+        except Exception:
+            prefix = "T"
+    return "example: " + example(words[0], prefix)
+
+
+def main(argv=None):
+    store = None
+    try:
+        a = build_parser().parse_args(argv)
+        if not a.cmd:
+            usage("a command is required (see --help)")
+        root = find_root()
+        configure(root)
+        store = Store(root)
+        if a.cmd in WRITERS or (a.cmd == "merged" and a.apply):
+            store.acquire()
+            try:
+                rc = HANDLERS[a.cmd](store, a)
+                store.regenerate_index()
+            finally:
+                store.release()
+        else:
+            rc = HANDLERS[a.cmd](store, a)
+        return rc or EXIT_OK
+    except TsError as e:
+        print("ticket-state: %s" % e.msg, file=sys.stderr)
+        if e.code == EXIT_USAGE:
+            line = _usage_example(argv)
+            if line:
+                print(line, file=sys.stderr)
+        return e.code
+    except SystemExit as e:  # --help
+        return EXIT_OK if not e.code else EXIT_USAGE
+
+
+if __name__ == "__main__":
+    sys.exit(main())

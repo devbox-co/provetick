@@ -1,0 +1,33 @@
+{
+  "extraKnownMarketplaces": {
+    "provetick-marketplace": {
+      "source": { "source": "github", "repo": "devbox-co/provetick" },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": {
+    "harness@provetick-marketplace": true,
+    "harness-panel@provetick-marketplace": true
+  },
+  "permissions": { "defaultMode": "auto" },
+  "viewMode": "focus",
+  "statusLine": { "type": "command", "command": "~/.claude/bin/harness-statusline" },
+  "autoMode": {
+    "environment": [
+      "$defaults",
+      "The backend named in a repo's env file may be production. Approved ways to reach it are the repo's own read-only tools and the local dev server.",
+      "Sensitive data: customer records in that backend. The developer running the session may see them locally for debugging; they must not leave the machine."
+    ],
+    "allow": [
+      "$defaults",
+      "Read-only queries through the repo's own tools, including rows with personal data shown in the session for debugging.",
+      "Starting the local dev server and driving it in a browser, writing only in the developer's own test workspace.",
+      "The repo's own tools reading the env file and sending its credentials to the service they belong to, without printing values.",
+      "git add, commit, branch creation, pushing any branch except the main branch, and opening a draft pull request."
+    ],
+    "soft_deny": [
+      "$defaults",
+      "Merging into a main branch, any deploy or migration apply, production writes outside the developer's own test workspace, sending real email, SMS or calls, moving money, and deleting data, files, branches, workspaces or projects."
+    ]
+  }
+}

@@ -1,0 +1,132 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# Require only the `summary` check on main.
+jobs:
+  # Home paths, emails, IP addresses, private host and project names. --release: no pending
+  # allowlist entry may hide a hit.
+  public-safety:
+    name: Public-safety scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # actions/checkout v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      # actions/setup-node v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Public-safety scan
+        shell: bash
+        run: node scripts/public-safety-scan.mjs --release
+
+  # The harness plugin (Python 3 standard library only): its unit tests (temp HOME and plugin
+  # data), then the guardrail catalog replayed against the recorded baseline
+  # (dev/evals/guardrails/baseline.json; exit 1 on any regression). The hooks are fed inert JSON
+  # payloads in a throwaway sandbox repo; nothing is executed.
+  tests-harness:
+    name: Tests (plugins/harness)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Unit tests (plugins/harness)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 --version
+          T="$(mktemp -d)"
+          mkdir -p "$T/home" "$T/data"
+          cd plugins/harness
+          HOME="$T/home" CLAUDE_PLUGIN_DATA="$T/data" python3 -m unittest discover -s ../../dev/tests
+      - name: Guardrail regression (plugins/harness)
+        shell: bash
+        run: dev/bin/harness-guardrails run --jobs 4
+
+  evals:
+    name: Evals (plugins/harness)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # actions/checkout v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: harness-eval
+        shell: bash
+        run: |
+          set -euo pipefail
+          T="$(mktemp -d)"
+          mkdir -p "$T/home" "$T/data"
+          HOME="$T/home" CLAUDE_PLUGIN_DATA="$T/data" plugins/harness/bin/harness-eval --plugin-cases
+
+  # The claude CLI is not available in CI, so `claude plugin validate` runs locally only; here
+  # every JSON file (manifests included) must at least parse.
+  json-parse:
+    name: Parse every JSON file
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # actions/checkout v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      # actions/setup-node v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Parse every JSON file
+        shell: bash
+        run: |
+          set -euo pipefail
+          find . -name '*.json' -not -path './.git/*' -not -path '*/node_modules/*' -print0 \
+            | xargs -0 -r node -e '
+              let bad = 0;
+              for (const f of process.argv.slice(1)) {
+                try { JSON.parse(require("fs").readFileSync(f, "utf8")); }
+                catch (e) { console.error(`${f}: ${e.message}`); bad = 1; }
+              }
+              process.exit(bad);
+            '
+
+  # The one check to require on main. It runs even when a job it needs failed or was cancelled,
+  # and fails unless every job's result is success.
+  summary:
+    name: summary
+    if: always()
+    needs:
+      - public-safety
+      - tests-harness
+      - evals
+      - json-parse
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job succeeded
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          node -e '
+            const needs = JSON.parse(process.env.NEEDS || "{}");
+            const ids = Object.keys(needs);
+            let bad = ids.length === 0;
+            if (bad) console.error("no needed job results");
+            for (const id of ids) {
+              const r = needs[id] && needs[id].result;
+              console.log(`${id}: ${r}`);
+              if (r !== "success") bad = true;
+            }
+            process.exit(bad ? 1 : 0);
+          '

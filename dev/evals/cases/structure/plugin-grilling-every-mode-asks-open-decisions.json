@@ -1,0 +1,8 @@
+{
+  "id": "plugin-grilling-every-mode-asks-open-decisions",
+  "kind": "structure",
+  "description": "Issue #27: in every ticket mode an open decision goes to the owner in rounds until the frontier is empty; the lead never resolves it alone (0.4.0: the rule lives in the grilling skill).",
+  "check": "contains",
+  "path": "skills/grilling/SKILL.md",
+  "value": "an open decision is never resolved alone. Ask rounds until the frontier is empty"
+}

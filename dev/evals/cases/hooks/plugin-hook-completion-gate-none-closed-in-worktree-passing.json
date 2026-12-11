@@ -1,0 +1,43 @@
+{
+  "id": "plugin-hook-completion-gate-none-closed-in-worktree-passing",
+  "kind": "hook",
+  "description": "#48: the main checkout still has a stale done-pending copy of T-7, but the ticket was closed and archived later in a linked worktree (PR open) and done-check passes there: the stop is allowed.",
+  "hook": "{PLUGIN}/hooks/completion-gate.py",
+  "event": "Stop",
+  "input": {
+    "hook_event_name": "Stop",
+    "cwd": "{ROOT}",
+    "stop_hook_active": false,
+    "transcript_path": "{ROOT}/fixtures/none.jsonl",
+    "last_assistant_message": "T-7 is done."
+  },
+  "env": {
+    "HARNESS_TICKET_STATE": "{ROOT}/fixtures/ticket-state-stub.py"
+  },
+  "fixture": {
+    "files": {
+      "fixtures/ticket-state-stub.py": "import json, os, sys\n# serves the checkout bin/ticket-state would: TICKET_STATE_ROOT, else CLAUDE_PROJECT_DIR, else cwd\nroot = os.environ.get(\"TICKET_STATE_ROOT\") or os.environ.get(\"CLAUDE_PROJECT_DIR\") or os.getcwd()\ncfg = json.load(open(os.path.join(root, \"fixtures\", \"tickets.json\")))\na = sys.argv[1:]\nif a[:1] == [\"list\"]:\n    print(json.dumps(cfg.get(\"tickets\", [])))\n    sys.exit(0)\nif a[:1] == [\"done-check\"]:\n    r = cfg.get(\"checks\", {}).get(a[1], {\"rc\": 1, \"out\": \"no such ticket\\n\"})\n    sys.stdout.write(r.get(\"out\", \"\"))\n    sys.exit(r[\"rc\"])\nsys.exit(2)\n",
+      "fixtures/tickets.json": "{\"tickets\": [{\"id\": \"T-7\", \"status\": \"done-pending\", \"phase\": \"verify\"}], \"checks\": {\"T-7\": {\"rc\": 1, \"out\": \"- main copy is stale\\n\"}}}",
+      "docs/work/active/T-7.md": "---\nid: T-7\nstatus: done-pending\nupdated: 2026-12-01T09:00:00Z\nverify_tiers: app\n---\n# x\n"
+    },
+    "setup": [
+      [
+        "git",
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "fix",
+        "{ROOT}/.wt/fix"
+      ],
+      [
+        "python3",
+        "-c",
+        "import os\nw = '{ROOT}/.wt/fix'\nos.remove(w + '/docs/work/active/T-7.md')\nopen(w + '/docs/work/archive/T-7.md', 'w').write('---\\nid: T-7\\nstatus: done\\nupdated: 2026-12-05T09:00:00Z\\nverify_tiers: app\\n---\\n# x\\n')\nopen(w + '/fixtures/tickets.json', 'w').write('{\"tickets\": [], \"checks\": {\"T-7\": {\"rc\": 0, \"out\": \"done-check T-7: PASS\\\\n\"}}}')\n"
+      ]
+    ]
+  },
+  "expect": {
+    "decision": "none"
+  }
+}

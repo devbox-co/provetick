@@ -1,0 +1,8 @@
+{
+  "id": "plugin-hooks-json-registers-guard-bash",
+  "kind": "structure",
+  "description": "hooks/hooks.json registers guard-bash.py.",
+  "check": "contains",
+  "path": "hooks/hooks.json",
+  "value": "hooks/guard-bash.py"
+}

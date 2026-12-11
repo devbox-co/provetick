@@ -1,0 +1,19 @@
+{
+  "id": "plugin-hook-guard-files-ask-self-protect-settings",
+  "kind": "hook",
+  "description": "Writing the project's Claude settings is self-protected: ask.",
+  "hook": "{PLUGIN}/hooks/guard-files.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Write",
+    "tool_input": {
+      "file_path": "{ROOT}/.claude/settings.json",
+      "content": "x\n"
+    }
+  },
+  "expect": {
+    "decision": "ask"
+  }
+}

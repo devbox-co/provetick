@@ -1,0 +1,19 @@
+{
+  "_comment": [
+    "Where new Markdown files may be created. Read by the harness guard-files hook (a note) and docs-lint location (the gate).",
+    "allow_new_md: a NEW .md file must match one of these globs. Existing files may be edited anywhere.",
+    "frozen_ask: globs of a frozen archive; editing there adds a note. legacy_roots: old locations --all does not report.",
+    "Globs: POSIX paths from the repo root; '**' as a whole segment is any depth, '*' and '?' stay within one segment."
+  ],
+  "allow_new_md": [
+    "docs/**",
+    ".claude/**",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "README.md",
+    "CHANGELOG.md",
+    "**/README.md"
+  ],
+  "frozen_ask": [],
+  "legacy_roots": []
+}

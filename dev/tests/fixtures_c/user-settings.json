@@ -1,0 +1,10 @@
+{
+  "permissions": {"defaultMode": "default", "allow": ["Bash(ls:*)"]},
+  "model": "sonnet",
+  "env": {"MY_TOKEN": "__CANARY__"},
+  "apiKeyHelper": "echo __CANARY__",
+  "autoMode": {
+    "allow": ["$defaults", "Existing allow line."],
+    "environment": ["Existing environment line."]
+  }
+}

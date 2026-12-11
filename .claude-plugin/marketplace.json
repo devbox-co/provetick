@@ -1,0 +1,25 @@
+{
+  "name": "provetick-marketplace",
+  "description": "The provetick marketplace: the harness plugin (a ticket loop with guards, verification and lessons for Claude Code) and its control panel.",
+  "owner": {
+    "name": "devbox-co"
+  },
+  "plugins": [
+    {
+      "name": "harness",
+      "source": "./plugins/harness",
+      "description": "Shared engineering harness: a /ticket router over adapted mattpocock skills (debugging, TDD, specs, two-axis review), guards for irreversible actions, secret scanning and team-wide lessons.",
+      "author": {
+        "name": "devbox-co"
+      }
+    },
+    {
+      "name": "harness-panel",
+      "source": "./plugins/harness-panel",
+      "description": "Control panel for the harness plugin: switches on/off with a click, your tickets, harness health, lessons. Opens beside the chat (/harness-panel).",
+      "author": {
+        "name": "devbox-co"
+      }
+    }
+  ]
+}

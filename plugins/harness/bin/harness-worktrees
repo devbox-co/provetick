@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""harness-worktrees: list this repository's worktrees, and remove the finished ones.
+
+    harness-worktrees list  [--json] [--root DIR]
+    harness-worktrees prune [--yes] [--root DIR]
+
+list   every checkout of the repository (the main one and each linked worktree) with its branch,
+       whether its commits are merged into the default branch or pushed (or only local), the
+       number of uncommitted files (changed or untracked, not ignored), who made it (this
+       session: a Claude Code `agent-<id>` worktree whose subagent transcript belongs to
+       CLAUDE_CODE_SESSION_ID; else other) and whether prune would remove it, with the reason.
+prune  removes, with `git worktree remove` (never --force, so git itself refuses a dirty one),
+       only worktrees that are merged or pushed AND clean AND inside <main>/.claude/worktrees/
+       or ../<repo>-wt/. It never removes the main checkout, the checkout you are in, a locked
+       one, or one with uncommitted files, and never deletes a branch. It prints what it removed
+       and what it kept and why. It asks first; without a terminal (an agent's Bash call) and
+       without --yes it only shows the plan.
+
+The rule and the fields: lib/harness_lib/worktrees.py. The default branch is origin/HEAD, else the
+profile's first mainBranches entry that exists. Offline; git only.
+Exit: 0 done (or nothing to do), 1 a removal failed, 2 usage or not a git repository.
+"""
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))  # noqa: E401,E702
+
+import argparse  # noqa: E402
+import json  # noqa: E402
+import time  # noqa: E402
+
+from harness_lib import checkouts, errors, profile, worktrees  # noqa: E402
+
+
+def load(root, budget=None):
+    main_branches = ("main", "master")
+    try:
+        prof = profile.load(checkouts.toplevel(root) or root)
+        mb = prof.get("mainBranches")
+        if isinstance(mb, list) and mb:
+            main_branches = tuple(x for x in mb if isinstance(x, str))
+    except Exception:
+        pass
+    deadline = time.monotonic() + budget if budget else None
+    return worktrees.inventory(root, main_branches=main_branches,
+                               session_id=os.environ.get("CLAUDE_CODE_SESSION_ID") or None,
+                               deadline=deadline)
+
+
+def state_text(w):
+    return {"merged": "merged", "pushed": "pushed", "local": "not pushed"}.get(w["state"], "state unknown")
+
+
+def describe(w):
+    n = w["uncommitted"]
+    count = "not checked" if n is None else "%d uncommitted" % n
+    branch = w["branch"] or ("(detached %s)" % w["head"][:9] if w["head"] else "(no commit)")
+    return "%s  %s  %s  %s  created by %s" % (w["path"], branch, state_text(w), count, w["created_by"])
+
+
+def print_list(inv):
+    print("worktrees of %s (default branch %s)" % (inv["main_checkout"] or "a bare repository",
+                                                   inv["default"] or "not found"))
+    for w in inv["worktrees"]:
+        print("  %s" % describe(w))
+        print("      %s: %s" % ("can be removed" if w["removable"] else "kept", w["reason"]))
+    total, removable, dirty = worktrees.summary(inv)
+    tail = "%d checkout(s), %d can be removed, %d with uncommitted work" % (total, removable, dirty)
+    if not inv["complete"]:
+        tail += " (not all checked in time)"
+    print(tail + (": run `harness-worktrees prune`" if removable else "."))
+
+
+def confirm(n, from_stdin):
+    if not from_stdin and not sys.stdin.isatty():
+        return None
+    try:
+        sys.stdout.write("Remove %d worktree(s)? [y/N] " % n)
+        sys.stdout.flush()
+        answer = sys.stdin.readline()
+    except (OSError, ValueError):
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def prune(inv, yes, from_stdin):
+    todo = [w for w in inv["worktrees"] if w["removable"]]
+    for w in inv["worktrees"]:
+        if not w["removable"]:
+            print("kept     %s: %s" % (w["path"], w["reason"]))
+    if not todo:
+        print("nothing to remove.")
+        return 0
+    for w in todo:
+        print("remove   %s (%s): %s" % (w["path"], w["branch"] or "detached", w["reason"]))
+    if not yes:
+        ok = confirm(len(todo), from_stdin)
+        if ok is None:
+            print("no terminal to ask in: nothing removed. Rerun with --yes to remove the %d worktree(s) above."
+                  % len(todo))
+            return 0
+        if not ok:
+            print("nothing removed.")
+            return 0
+    failed = 0
+    main = inv["main_checkout"] or todo[0]["path"]
+    for w in todo:
+        rc, _ = checkouts.git(main, "worktree", "remove", w["path"], timeout=60.0)
+        if rc == 0 and not os.path.exists(w["path"]):
+            print("removed  %s (branch %s kept)" % (w["path"], w["branch"] or "none"))
+        else:
+            failed += 1
+            print("FAILED   %s: `git worktree remove` refused or could not write there (a sandbox, a "
+                  "file in use); left as it is" % w["path"])
+    print("%d removed, %d failed, %d kept." % (len(todo) - failed, failed, len(inv["worktrees"]) - len(todo)))
+    return 1 if failed else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="harness-worktrees", description="List and prune this repository's worktrees.")
+    ap.add_argument("command", choices=("list", "prune"))
+    ap.add_argument("--json", action="store_true", help="list: machine-readable output")
+    ap.add_argument("--yes", action="store_true", help="prune: remove without asking")
+    ap.add_argument("--root", default=None, help="a folder inside the repository (default: the current one)")
+    ap.add_argument("--budget", type=float, default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--confirm-stdin", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    root = os.path.realpath(a.root or os.getcwd())
+    if not os.path.isdir(root):
+        print("harness-worktrees: --root is not a folder", file=sys.stderr)
+        return 2
+    inv = load(root, budget=max(0.2, min(a.budget, 60.0)) if a.budget else None)
+    if inv is None:
+        print("harness-worktrees: not a git repository (or git failed): %s" % root, file=sys.stderr)
+        return 2
+    if a.command == "list":
+        if a.json:
+            total, removable, dirty = worktrees.summary(inv)
+            print(json.dumps(dict(inv, counts={"checkouts": total, "removable": removable, "dirty": dirty}),
+                             indent=2))
+        else:
+            print_list(inv)
+        return 0
+    return prune(inv, a.yes, a.confirm_stdin)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        errors.record("harness-worktrees", exc)
+        print("harness-worktrees crashed (%s); logged for /harness:report" % exc.__class__.__name__,
+              file=sys.stderr)
+        sys.exit(1)

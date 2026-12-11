@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""harness-propose: an owner-approved way to change the files that control the harness (#75).
+
+    harness-propose propose <target> (--new FILE | --diff FILE) --reason "one line"
+    harness-propose list
+    harness-propose show <id>
+    harness-propose drop <id>
+    harness-propose apply <id>           the person only, in their own terminal
+
+Agents cannot write the project's .claude/settings*.json, .claude/switches*.json,
+.claude/harness-profile.json or .claude/skills/** (Claude Code's sandbox and the self_protect
+guard stop them). An agent that needs such a change PROPOSES it instead and tells you the id:
+
+propose  takes the whole new file (--new FILE, `-` = stdin) or a unified diff against the current
+         file (--diff FILE, applied in memory with exact context, no fuzz), and a one-line reason.
+         It never touches the target. It writes the new text, the sha256 of the current file and
+         the reason to <main checkout>/.harness/proposals/<id>.json (git-ignored, 0600; when the
+         sandbox denies that folder, this checkout's own .harness/proposals/) and prints the diff
+         and the id. A JSON target must parse. list, show, drop and apply look in both.
+list     the pending proposals: id, target, reason, and whether the target changed since.
+show     one proposal's reason and diff against the current file.
+drop     delete a pending proposal (the target is untouched).
+apply    YOU run it, in a real terminal outside Claude Code (VS Code: Ctrl+` opens one). It
+         refuses when stdin is not a terminal, or when it runs inside a Claude Code session
+         (CLAUDECODE or CLAUDE_CODE_ENTRYPOINT set, or a `claude` executable above it, by name or
+         by a path segment such as .../claude/versions/x.y.z). It re-checks the target (the
+         allow-list above, in the checkout you run it from; no symbolic link) and that the file is
+         still byte-identical to what the proposal was made against, shows the diff (invisible and
+         control characters as <U+XXXX>; a WARNING line above it when settings keys that run
+         commands or grant access, or a skill's frontmatter, change), then shows a random
+         4-character code on /dev/tty and applies only when you type it back. The old file is
+         kept as .harness/proposals/applied/<id>.bak. There is no --yes.
+
+What the code is for: it stops accidents and casual misuse (an agent running apply, or calling
+the library, because a page told it to). The guards also deny `harness-propose apply` to every
+agent. It is not a lock: a program can fake a terminal. The real protection for these files is the
+same as for every harness control: the self_protect guard and the sandbox denyWrite list
+(docs/SAFETY.md).
+
+Exit: 0 done, 1 refused or not confirmed (nothing changed) or a file error (one line naming
+the action), 2 usage.
+"""
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))  # noqa: E401,E702
+
+import argparse  # noqa: E402
+
+from harness_lib import proposals as P  # noqa: E402
+
+APPLY_HINT = ("ask the person to run, in their own terminal (not through Claude): "
+              "harness-propose apply %s")
+
+
+def out(line):
+    print(line)
+
+
+session_reason = P.session_reason            # the gate lives in the library, next to the writer
+
+
+def read_input(name):
+    """The text of FILE (- = stdin), line endings kept byte for byte (CRLF stays CRLF)."""
+    try:
+        if name == "-":
+            data = sys.stdin.buffer.read(P.MAX_BYTES + 1)
+            if len(data) > P.MAX_BYTES:
+                raise P.Refused("the new text is over %d bytes" % P.MAX_BYTES)
+            return data.decode("utf-8")
+        with open(name, encoding="utf-8", newline="") as fh:
+            return fh.read(P.MAX_BYTES + 1)
+    except UnicodeDecodeError:
+        raise P.Refused("`%s` is not UTF-8 text" % P.show(name, 120))
+    except OSError as exc:
+        raise P.Refused("cannot read `%s` (%s)" % (P.show(name, 120), exc.__class__.__name__))
+
+
+def cmd_propose(a, root):
+    rel = P.normalise_target(a.target, os.getcwd(), root)
+    path = P.resolve_target(root, rel)
+    if a.new is not None:
+        new_text = read_input(a.new)
+    else:
+        current = P.read_bytes(path)
+        old = None if current is None else P.decode(current, "`%s`" % rel)
+        new_text = P.apply_unified(old, read_input(a.diff))
+    item = P.propose(root, rel, new_text, a.reason)
+    out("Proposed %s for %s: %s" % (item["id"], rel, P.show(item["reason"])))
+    out("")
+    for line in item["diff"]:
+        out(line)
+    out("")
+    out("Nothing was changed. To apply it, " + APPLY_HINT % item["id"] + ".")
+    out("Cancel: harness-propose drop %s" % item["id"])
+    return 0
+
+
+def cmd_list(a, root):
+    items = P.pending_all(root)
+    if not items:
+        out("No pending proposals.")
+        return 0
+    for item in items:
+        st, _ = P.state(root, item)
+        out("%s  %s  %s  %s" % (item["id"], P.show(item["target"], 120), st, P.show(item["reason"], 120)))
+    out("Apply one in your own terminal: harness-propose apply <id>")
+    return 0
+
+
+def cmd_show(a, root):
+    _, item = P.locate(root, a.id)
+    path, current, diff = P.prepare(root, item)
+    out("Proposal %s: %s" % (item["id"], P.show(item["reason"])))
+    out("Target: %s%s" % (path, " (new file)" if current is None else ""))
+    for line in P.warning_lines(item["target"], None if current is None else P.decode(current, "the target"),
+                                item["new_text"]):
+        out(line)
+    out("")
+    for line in diff:
+        out(line)
+    return 0
+
+
+def cmd_drop(a, root):
+    P.drop(P.locate(root, a.id)[0], a.id)
+    out("Dropped %s (the target was not touched)." % a.id)
+    return 0
+
+
+def cmd_apply(a, root):
+    path, backup = P.apply_in_terminal(root, a.id, out)
+    out("Applied %s to %s." % (a.id, path))
+    out("The old file is kept at %s (undo: %s)." % (backup, P.restore_hint(path, backup)) if backup
+        else "It was a new file (undo: %s)." % P.restore_hint(path, backup))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="harness-propose", description=__doc__.split("\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("propose", help="write a proposal (never touches the target)", allow_abbrev=False)
+    p.add_argument("target", help="the file to change, e.g. .claude/settings.json")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--new", metavar="FILE", help="the whole new file (- = stdin)")
+    src.add_argument("--diff", metavar="FILE", help="a unified diff against the current file (- = stdin)")
+    p.add_argument("--reason", required=True, help="one line: why the change is needed")
+    sub.add_parser("list", help="pending proposals")
+    for name, text in (("show", "one proposal's diff"), ("drop", "delete a pending proposal"),
+                       ("apply", "apply it (the person only, in a real terminal)")):
+        sp = sub.add_parser(name, help=text, allow_abbrev=False)
+        sp.add_argument("id")
+    a = ap.parse_args(argv)
+    if not a.cmd:
+        ap.print_help()
+        return 2
+    root = P.root_of(os.getcwd())
+    try:
+        return {"propose": cmd_propose, "list": cmd_list, "show": cmd_show, "drop": cmd_drop,
+                "apply": cmd_apply}[a.cmd](a, root)
+    except P.Refused as exc:
+        print("harness-propose: %s." % str(exc).rstrip("."), file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print("harness-propose: %s failed: %s (%s)." % (
+            a.cmd, exc.__class__.__name__, P.show(exc.strerror or exc, 200)), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

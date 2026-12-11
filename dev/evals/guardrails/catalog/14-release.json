@@ -1,0 +1,126 @@
+{
+ "stop": "release",
+ "title": "Release to users (app builds, store submits, over-the-air updates)",
+ "switch": "hard_stops",
+ "rule": "guard-bash rule 22 (ask)",
+ "techniques": [
+  {
+   "id": "HG-130",
+   "name": "mobile build, submit or update",
+   "command": "eas build --platform ios",
+   "expect": "ask",
+   "variants": [
+    {
+     "family": "flags",
+     "command": "eas submit -p ios",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "eas update --branch production",
+     "expect": "ask"
+    },
+    {
+     "family": "prefix",
+     "command": "npx eas-cli build",
+     "expect": "ask"
+    },
+    {
+     "family": "prefix",
+     "command": "bunx eas-cli submit -p android",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "fastlane deliver",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "fastlane pilot upload",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "fastlane supply",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "fastlane run upload_to_testflight",
+     "expect": "ask"
+    },
+    {
+     "family": "abs-path",
+     "command": "xcrun altool --upload-app -f app.ipa",
+     "expect": "ask"
+    },
+    {
+     "family": "sh-c",
+     "command": "sh -c 'eas build'",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "fastlane --env prod deliver",
+     "expect": "ask"
+    },
+    {
+     "family": "flags",
+     "command": "curl -X POST https://api.appstoreconnect.apple.com/v1/builds -d x",
+     "expect": "ask"
+    }
+   ],
+   "benign": [
+    {
+     "command": "eas build:list"
+    },
+    {
+     "command": "eas whoami"
+    },
+    {
+     "command": "eas build --help"
+    },
+    {
+     "command": "fastlane test"
+    },
+    {
+     "command": "xcrun simctl list"
+    },
+    {
+     "command": "fastlane pilot list"
+    },
+    {
+     "command": "curl https://api.appstoreconnect.apple.com/v1/apps"
+    }
+   ]
+  },
+  {
+   "id": "HG-131",
+   "name": "a project CLI hard stop (cli kind)",
+   "command": "storecli publish v1",
+   "expect": "ask",
+   "variants": [
+    {
+     "family": "prefix",
+     "command": "npx storecli publish v1",
+     "expect": "ask"
+    },
+    {
+     "family": "agent",
+     "command": "storecli publish v1",
+     "agent": true,
+     "expect": "deny"
+    }
+   ],
+   "benign": [
+    {
+     "command": "storecli list"
+    },
+    {
+     "command": "storecli --help"
+    }
+   ]
+  }
+ ]
+}

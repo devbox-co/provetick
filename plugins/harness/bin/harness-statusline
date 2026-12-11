@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""harness-statusline: one short status line for Claude Code (settings statusLine command).
+
+Reads Claude Code's statusLine JSON on stdin (model.display_name, cost.total_cost_usd,
+workspace.current_dir, session_id, context_window.used_percentage) and prints:
+    model · $session cost · ticket $ticket cost · ctx N% · branch
+and at 40% context or more: "⚠ ctx N% consider /compact or a scout" in place of "ctx N%".
+When this project's installed harness (installed_plugins.json: here, else the main checkout's
+record, else user scope) is newer than the version this session started with (noted by the
+session-start hook, keyed by the hashed session_id), it adds "⚠ harness X.Y.Z installed: restart
+Claude Code / Reload Window" (#60; harness_lib.pluginversion).
+context_window.used_percentage may be null early in a session or missing in an older Claude
+Code: then the ctx part is left out (never computed here).
+Claude Code runs it through the shim harness-setup writes (~/.claude/bin/harness-statusline),
+because a statusLine command does not get the plugin's bin/ on PATH.
+
+The ticket is the one this session marked through ticket-state (stats.session_ticket, keyed by
+the hashed session_id and this checkout's root) while it is still open in <paths.work>/active,
+else the newest open ticket that is "mine" in <paths.work>/active/<P>-<n>.md (profile
+paths.work, default docs/work; ticketPrefix, default T). It reads only each file's frontmatter
+(id, owner, status, mode), at most the 200 newest files, and never runs ticket-state. "Mine" is
+ticket-state's `list --mine` rule (its Ownership class): names = switches.local.json `ticket_owner`
+(comma list; this checkout's file, else the main checkout's), else git user.name and user.email;
+no names means every ticket is mine; an owner is mine when one of its [,;()] parts is a name (lower
+case; an email also by its local part); a blank owner is mine when the git author who first added
+the file is me or nobody has committed it yet. Those creators come from one `git log`, run only
+when a blank owner is met and cached in <plugin data>/statusline-creators.json keyed by the repo
+root and HEAD: a cache hit costs one `git rev-parse HEAD`. On a miss the `git log` gets 300 ms; when
+that is not enough (a long history), the last cached map is used (a newer ticket is
+then simply treated as uncommitted) or blank-owner tickets are left out, and a detached
+`harness-statusline --refresh-creators <root>` rebuilds the cache with a 20 s budget for the next
+refresh (at most one every 60 s). The branch comes from git within 300 ms. Any part that fails is
+left out. Stats: the status line records no cost (the Stop hook records the session's cost and its
+ticket's share, stats.observe_stop); it only reads the ticket's cost so far through
+stats.track_ticket_cost. The ticket cost shown is the local total for that ticket over all sessions
+on this machine since tracking began (other machines' sessions are not in it). Never crashes,
+always exits 0.
+"""
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))  # noqa: E401,E702
+
+import json  # noqa: E402
+import re  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
+
+SEP = " · "
+TIMEOUT = 0.3
+CLOSED = {"done", "archived", "closed", "cancelled", "canceled"}
+MAX_FILES = 200
+MAX_FM_LINES = 80
+FM_LINE = re.compile(r"^([a-z_]+):(?: (.*))?$")
+WANT = ("id", "owner", "status", "mode")
+CTX_WARN = 40
+
+
+def _quick(argv, cwd, timeout=TIMEOUT):
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    try:
+        proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL, errors="replace", env=env)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _branch(cwd):
+    out = _quick(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], cwd)
+    name = (out or "").strip()
+    return name if name and name != "HEAD" else ""
+
+
+# --------------------------------------------------------------------------- project and identity
+
+def find_root(cwd):
+    """The nearest folder at or above cwd holding .git (a dir, or a worktree's file), else cwd."""
+    here = os.path.abspath(cwd)
+    while True:
+        if os.path.exists(os.path.join(here, ".git")):
+            return here
+        up = os.path.dirname(here)
+        if up == here:
+            return os.path.abspath(cwd)
+        here = up
+
+
+def main_checkout(root):
+    """The main checkout of a git worktree, read from the .git files (no git call); else None."""
+    dotgit = os.path.join(root, ".git")
+    if not os.path.isfile(dotgit):
+        return None
+    try:
+        with open(dotgit, encoding="utf-8") as fh:
+            first = fh.readline().strip()
+        if not first.startswith("gitdir:"):
+            return None
+        gitdir = os.path.normpath(os.path.join(root, first[len("gitdir:"):].strip()))
+        common = gitdir
+        commondir = os.path.join(gitdir, "commondir")
+        if os.path.isfile(commondir):
+            with open(commondir, encoding="utf-8") as fh:
+                common = os.path.normpath(os.path.join(gitdir, fh.read().strip()))
+        return os.path.dirname(common)
+    except (OSError, ValueError):
+        return None
+
+
+def local_switches(root):
+    """ticket-state's local_switches: the first readable switches.local.json (this checkout, then
+    the main checkout)."""
+    paths = [os.path.join(root, ".claude", "switches.local.json")]
+    main = main_checkout(root)
+    if main:
+        paths.append(os.path.join(main, ".claude", "switches.local.json"))
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def my_identity(root):
+    """ticket-state's my_identity: ticket_owner (comma list), else git user.name and user.email."""
+    configured = local_switches(root).get("ticket_owner")
+    if isinstance(configured, str) and configured.strip():
+        return [name.strip() for name in configured.split(",") if name.strip()]
+    out = _quick(["git", "-C", root, "config", "--get-regexp", r"^user\.(name|email)$"], root) or ""
+    found = {}
+    for line in out.splitlines():
+        key, _, value = line.partition(" ")
+        if key in ("user.name", "user.email"):
+            found[key] = value.strip()  # the last value wins, as in `git config <key>`
+    return [found[k] for k in ("user.name", "user.email") if found.get(k)]
+
+
+class Ownership:
+    """ticket-state's Ownership. creators_fn() -> {ticket id: author email}, or None when git failed."""
+
+    def __init__(self, names, creators_fn):
+        self.names = names
+        self.tokens = set()
+        for name in names:
+            name = name.lower()
+            self.tokens.add(name)
+            if "@" in name:
+                self.tokens.add(name.split("@", 1)[0])
+        self.creators_fn = creators_fn
+        self.loaded = False
+        self.creators = None
+
+    def names_me(self, text):
+        parts = {part.strip() for part in re.split(r"[,;()]", text.lower()) if part.strip()}
+        return bool(parts & self.tokens)
+
+    def is_mine(self, fm):
+        if not self.names:
+            return True
+        owner = (fm.get("owner") or "").strip()
+        if owner:
+            return self.names_me(owner)
+        if not self.loaded:
+            self.creators, self.loaded = self.creators_fn(), True
+        if self.creators is None:
+            return False
+        creator = self.creators.get(fm.get("id"))
+        return creator is None or self.names_me(creator)
+
+
+# --------------------------------------------------------------------------- tickets
+
+def _id_num(tid):
+    try:
+        return int(tid.rsplit("-", 1)[1])
+    except (IndexError, ValueError):
+        return 10 ** 12
+
+
+def read_frontmatter(path):
+    """{id, owner, status} from the frontmatter only (stops at its closing ---); None when the file
+    has no frontmatter, no closing line within 80 lines, or no id."""
+    out = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            if fh.readline().rstrip("\r\n") != "---":
+                return None
+            for _ in range(MAX_FM_LINES):
+                raw = fh.readline()
+                if not raw:
+                    return None
+                text = raw.rstrip("\r\n")
+                if text == "---":
+                    return out if out.get("id") else None
+                m = FM_LINE.match(text)
+                if m and m.group(1) in WANT and m.group(1) not in out:
+                    out[m.group(1)] = (m.group(2) or "").strip()
+    except OSError:
+        return None
+    return None
+
+
+REFRESH_TIMEOUT = 20.0
+REFRESH_EVERY = 60.0
+
+
+def _cache_path():
+    from harness_lib import errors
+    return os.path.join(errors.data_dir(), "statusline-creators.json")
+
+
+def _read_cache():
+    try:
+        with open(_cache_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_cache(root, head, creators):
+    data = _read_cache()
+    data[root] = {"head": head, "creators": creators}
+    path = _cache_path()
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _spawn_refresh(root):
+    """Start one detached cache rebuild (at most one every REFRESH_EVERY seconds)."""
+    lock = _cache_path() + ".refresh"
+    try:
+        if time.time() - os.path.getmtime(lock) < REFRESH_EVERY:
+            return
+    except OSError:
+        pass
+    try:
+        with open(lock, "w") as fh:
+            fh.write(str(os.getpid()))
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), "--refresh-creators", root],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+    except OSError:
+        pass
+
+
+def _creators_cached(root, work, file_re):
+    """Creators map from the cache when HEAD matches, else from git within 300 ms (then cached);
+    on a git timeout the last cached map (or None) and a background refresh."""
+    head = (_quick(["git", "-C", root, "rev-parse", "HEAD"], root) or "").strip()
+    entry = _read_cache().get(root)
+    entry = entry if isinstance(entry, dict) and isinstance(entry.get("creators"), dict) else None
+    if head and entry and entry.get("head") == head:
+        return entry["creators"]
+    creators = _git_creators(root, work, file_re)
+    if creators is not None:
+        if head:
+            _write_cache(root, head, creators)
+        return creators
+    if head:
+        _spawn_refresh(root)
+    return entry["creators"] if entry else None
+
+
+def refresh_creators(root):
+    """`--refresh-creators <root>`: rebuild the cache entry with REFRESH_TIMEOUT."""
+    from harness_lib import profile
+    root = os.path.realpath(root)
+    prof = profile.load(root)
+    work = (prof.get("paths", {}).get("work") or "docs/work").strip().strip("/") or "docs/work"
+    prefix = str(prof.get("ticketPrefix") or "T").strip() or "T"
+    file_re = re.compile(r"^%s-\d+\.md$" % re.escape(prefix))
+    head = (_quick(["git", "-C", root, "rev-parse", "HEAD"], root, REFRESH_TIMEOUT) or "").strip()
+    creators = _git_creators(root, work, file_re, REFRESH_TIMEOUT)
+    if head and creators is not None:
+        _write_cache(root, head, creators)
+
+
+def _git_creators(root, work, file_re, timeout=TIMEOUT):
+    """ticket-state's ticket_creators, within `timeout` (None when git fails or times out)."""
+    out = _quick(["git", "-C", root, "--no-optional-locks", "log", "-m", "--topo-order", "--diff-filter=AR",
+                  "--name-only", "--format=@%ae", "--", work + "/active", work + "/archive"], root, timeout)
+    if out is None:
+        return None
+    creators, author = {}, ""
+    for text in out.splitlines():
+        text = text.strip()
+        if text.startswith("@"):
+            author = text[1:].lower()
+        elif file_re.match(os.path.basename(text)):
+            creators[os.path.basename(text)[:-3]] = author
+    return creators
+
+
+def _work(root):
+    from harness_lib import profile
+    prof = profile.load(root)
+    work = (prof.get("paths", {}).get("work") or "docs/work").strip().strip("/") or "docs/work"
+    prefix = str(prof.get("ticketPrefix") or "T").strip() or "T"
+    return work, prefix
+
+
+def open_ticket_fm(root, tid):
+    """The frontmatter of active ticket `tid` when it is open, else None."""
+    work, prefix = _work(root)
+    if not re.match(r"^%s-\d+$" % re.escape(prefix), tid or ""):
+        return None
+    fm = read_frontmatter(os.path.join(root, work, "active", tid + ".md"))
+    if fm and fm.get("id") == tid and str(fm.get("status", "")).lower() not in CLOSED:
+        return fm
+    return None
+
+
+def iter_mine_open(root, names=None, limit=MAX_FILES):
+    """Ids of open tickets that are mine, newest id first, over the `limit` newest active files."""
+    for fm in iter_mine_open_fm(root, names, limit):
+        yield fm["id"]
+
+
+def iter_mine_open_fm(root, names=None, limit=MAX_FILES):
+    """Frontmatter of open tickets that are mine, newest id first (iter_mine_open)."""
+    work, prefix = _work(root)
+    file_re = re.compile(r"^%s-\d+\.md$" % re.escape(prefix))
+    active = os.path.join(root, work, "active")
+    try:
+        files = [n for n in os.listdir(active) if file_re.match(n)]
+    except OSError:
+        return
+    files.sort(key=lambda n: _id_num(n[:-3]), reverse=True)
+    if names is None:
+        names = my_identity(root)
+    own = Ownership(names, lambda: _creators_cached(root, work, file_re))
+    for n in files[:limit]:
+        fm = read_frontmatter(os.path.join(active, n))
+        if fm and str(fm.get("status", "")).lower() not in CLOSED and own.is_mine(fm):
+            yield fm
+
+
+def active_ticket(root, names=None):
+    """The newest open ticket that is mine, '' when none."""
+    return next(iter_mine_open(root, names), "")[:40]
+
+
+def current_ticket(root, session=None, names=None):
+    """(id, mode) of the ticket this session works on: its ticket-state marker when still open,
+    else the newest open ticket that is mine; ("", "") when none. mode defaults to lean."""
+    fm = None
+    if session:
+        try:
+            from harness_lib import stats
+            fm = open_ticket_fm(root, stats.session_ticket(session, root))
+        except Exception:
+            fm = None
+    if fm is None:
+        fm = next(iter_mine_open_fm(root, names), None)
+    if not fm:
+        return "", ""
+    return fm["id"][:40], (fm.get("mode") or "lean").strip().lower()
+
+
+def _ticket(cwd, session=None):
+    try:
+        return current_ticket(find_root(cwd), session)
+    except Exception:
+        return "", ""
+
+
+def _usd(data):
+    cost = (data.get("cost") or {}).get("total_cost_usd") if isinstance(data.get("cost"), dict) else None
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+        return float(cost)
+    return None
+
+
+def context_part(data):
+    """"ctx N%" from context_window.used_percentage (a number 0..100), with the nudge at
+    CTX_WARN% or more; "" when the field is missing or null (early in a session)."""
+    cw = data.get("context_window")
+    pct = cw.get("used_percentage") if isinstance(cw, dict) else None
+    if isinstance(pct, bool) or not isinstance(pct, (int, float)) or pct != pct or not 0 <= pct <= 100:
+        return ""
+    pct = int(round(pct))           # compare what is shown: 39.6 shows 40% and warns
+    if pct >= CTX_WARN:
+        return "\u26a0 ctx %d%% consider /compact or a scout" % pct
+    return "ctx %d%%" % pct
+
+
+def ticket_part(data, cwd, tid, mode):
+    """"T-12 $1.40": the ticket and its cost so far (stats.track_ticket_cost, which also records
+    the ticket_cost deltas); just the id when there is no cost or session."""
+    session = data.get("session_id")
+    usd = _usd(data)
+    so_far = None
+    if isinstance(session, str) and session and usd is not None:
+        try:
+            from harness_lib import stats
+            so_far = stats.track_ticket_cost(session, usd, tid or None, mode, root=find_root(cwd))
+        except Exception:
+            so_far = None
+    if not tid:
+        return ""
+    return "%s $%.2f" % (tid, so_far) if so_far is not None else tid
+
+
+def _cost(data):
+    cost = (data.get("cost") or {}).get("total_cost_usd") if isinstance(data.get("cost"), dict) else None
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+        return "$%.2f" % cost
+    return ""
+
+
+def restart_part(data, cwd):
+    """Issue 60: "⚠ harness X installed: restart ..." when this project's installed record is newer
+    than the version this session started with (noted by session-start; this script itself runs
+    the newest installed copy through the shim, so its own version says nothing about the
+    session). "" when the session is unknown or runs the installed version."""
+    try:
+        from harness_lib import errors, pluginversion
+        session = data.get("session_id")
+        ddir = os.environ.get("CLAUDE_PLUGIN_DATA") or errors.derived_data_dir()
+        have = pluginversion.session_version(session, ddir)
+        if not have:
+            return ""
+        ws = data.get("workspace") if isinstance(data.get("workspace"), dict) else {}
+        proj = ws.get("project_dir")
+        root = proj if isinstance(proj, str) and os.path.isdir(proj) else find_root(cwd)
+        return pluginversion.status_part(have, pluginversion.installed_version(root))
+    except Exception:
+        return ""
+
+
+def line(data):
+    model = data.get("model") if isinstance(data.get("model"), dict) else {}
+    name = model.get("display_name") or model.get("id") or ""
+    ws = data.get("workspace") if isinstance(data.get("workspace"), dict) else {}
+    cwd = ws.get("current_dir") or data.get("cwd") or os.getcwd()
+    if not isinstance(cwd, str) or not os.path.isdir(cwd):
+        cwd = os.getcwd()
+    session = data.get("session_id") if isinstance(data.get("session_id"), str) else None
+    tid, mode = _ticket(cwd, session)
+    parts = [str(name)[:40] if name else "", _cost(data), ticket_part(data, cwd, tid, mode),
+             context_part(data), _branch(cwd), restart_part(data, cwd)]
+    return SEP.join(p for p in parts if p) or "harness"
+
+
+def main():
+    try:
+        raw = sys.stdin.read(1024 * 1024)
+        data = json.loads(raw) if raw.strip() else {}
+        if not isinstance(data, dict):
+            data = {}
+        text = line(data)
+    except Exception:  # a status line must never break the UI
+        text = "harness"
+    try:
+        sys.stdout.write(text.replace("\n", " ") + "\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--refresh-creators"] and len(sys.argv) > 2:
+        try:
+            refresh_creators(sys.argv[2])
+        except BaseException:
+            pass
+        sys.exit(0)
+    try:
+        main()
+    except BaseException:
+        pass
+    sys.exit(0)

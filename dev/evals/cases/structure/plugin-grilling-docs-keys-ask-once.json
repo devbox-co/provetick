@@ -1,0 +1,8 @@
+{
+  "id": "plugin-grilling-docs-keys-ask-once",
+  "kind": "structure",
+  "description": "Issue #27: decision records go under paths.decisions; the glossary comes from paths.glossary, and when it is unset the skill does not ask and never guesses a folder (0.4.0: skip writing, point the owner at /harness:setup).",
+  "check": "contains",
+  "path": "skills/grilling/SKILL.md",
+  "value": "When `paths.glossary` is unset, do not ask: skip writing terms and mention once that the owner can set it with `/harness:setup`; never guess a folder."
+}

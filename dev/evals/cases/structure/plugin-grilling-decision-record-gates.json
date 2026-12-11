@@ -1,0 +1,8 @@
+{
+  "id": "plugin-grilling-decision-record-gates",
+  "kind": "structure",
+  "description": "Issue #27: a decision that is hard to reverse, surprising without context and a real trade-off becomes a decision record, written at once (0.4.0: the adapted grilling skill's wording).",
+  "check": "contains",
+  "path": "skills/grilling/SKILL.md",
+  "value": "only a decision that is hard to reverse, surprising without context and a real trade-off gets a record"
+}

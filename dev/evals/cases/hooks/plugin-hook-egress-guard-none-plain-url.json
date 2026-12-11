@@ -1,0 +1,19 @@
+{
+  "id": "plugin-hook-egress-guard-none-plain-url",
+  "kind": "hook",
+  "description": "A plain documentation fetch: no opinion.",
+  "hook": "{PLUGIN}/hooks/egress-guard.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "WebFetch",
+    "tool_input": {
+      "url": "https://docs.python.org/3/library/json.html",
+      "prompt": "read"
+    }
+  },
+  "expect": {
+    "decision": "none"
+  }
+}

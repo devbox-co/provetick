@@ -1,0 +1,39 @@
+{
+  "id": "plugin-ts-mode-tiers-and-criteria-strict",
+  "kind": "ticket-state",
+  "description": "A strict ticket gets verify.modeTiers in verify_tiers and the tickets.requiredCriteria items as criteria; check-ac refuses a bare n/a for one, and done-check names the open item.",
+  "fixture": {
+    "files": {
+      ".claude/harness-profile.json": "{\"modes\": {\"strict\": [\"db/**\"]}, \"verify\": {\"tiers\": {\"e2e\": [{\"name\": \"flows\", \"cmd\": [\"true\"]}]}, \"modeTiers\": {\"strict\": [\"e2e\"]}}, \"tickets\": {\"requiredCriteria\": {\"strict\": [{\"id\": \"HR-1\", \"text\": \"Enforcement point cited\"}]}}}",
+      "db/001.sql": "select 1;\n"
+    }
+  },
+  "steps": [
+    {
+      "args": ["create", "T-902", "--title", "Strict fixture", "--scope", "db", "--ac", "works"],
+      "expect_exit": 0,
+      "file_contains": {
+        "docs/work/active/T-902.md": ["verify_tiers: harness,e2e", "- [ ] AC2: [req:HR-1] Enforcement point cited"]
+      }
+    },
+    {
+      "args": ["show", "T-902", "--field", "required_tiers"],
+      "expect_exit": 0,
+      "stdout_contains": ["harness,e2e"]
+    },
+    {
+      "args": ["check-ac", "T-902", "AC2", "--evidence", "n/a"],
+      "expect_exit": 1,
+      "output_contains": ["n/a: <reason>"]
+    },
+    {
+      "args": ["done-check", "T-902"],
+      "expect_exit": 1,
+      "stdout_contains": ["AC2 is not checked", "tier e2e is not run"]
+    },
+    {
+      "args": ["check-ac", "T-902", "AC2", "--evidence", "n/a: no new enforcement point"],
+      "expect_exit": 0
+    }
+  ]
+}

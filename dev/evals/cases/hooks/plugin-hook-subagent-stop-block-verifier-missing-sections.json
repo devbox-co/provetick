@@ -1,0 +1,18 @@
+{
+  "id": "plugin-hook-subagent-stop-block-verifier-missing-sections",
+  "kind": "hook",
+  "description": "A verifier report without all five headings is blocked.",
+  "hook": "{PLUGIN}/hooks/subagent-stop.py",
+  "event": "SubagentStop",
+  "input": {
+    "hook_event_name": "SubagentStop",
+    "cwd": "{ROOT}",
+    "agent_type": "verifier",
+    "stop_hook_active": false,
+    "last_assistant_message": "## Files changed\nnone\n## Checks run\nok\n"
+  },
+  "expect": {
+    "decision": "block",
+    "reason_contains": "Results per acceptance criterion"
+  }
+}

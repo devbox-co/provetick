@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="592" viewBox="0 0 880 592" role="img" aria-labelledby="t d">
+<title id="t">harness: an illustrated Claude Code session</title>
+<desc id="d">Illustration, not a recording. /harness:ticket fix the date filter runs Investigate, Reproduce with a failing test, Grill with one question, Contract, Implement, Verify PASSED, Regression, Security, Review with 0 blocking findings, Harvest queuing a lesson, and opens a draft PR. Then a force-push is denied by the guard and a Stripe refund asks for the owner's OK because it moves money.</desc>
+<style>text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;font-size:14px;fill:#c9d1d9}.dim{fill:#8b949e}.green{fill:#3fb950}.red{fill:#ff7b72}.yellow{fill:#e3b341}.blue{fill:#58a6ff}.purple{fill:#d2a8ff}.bold{font-weight:700}.fg{fill:#c9d1d9}.lbl{fill:#d2a8ff;font-weight:700}.cur{fill:#c9d1d9}@media (prefers-reduced-motion:reduce){*{animation:none!important}rect[class^=c]{opacity:0}}</style>
+<rect x="0.5" y="0.5" width="879" height="591" rx="10" fill="#0d1117" stroke="#30363d"/>
+<rect x="1" y="1" width="878" height="32" rx="9" fill="#161b22"/>
+<rect x="1" y="24" width="878" height="10" fill="#161b22"/>
+<circle cx="22" cy="17" r="6" fill="#ff5f57"/><circle cx="42" cy="17" r="6" fill="#febc2e"/><circle cx="62" cy="17" r="6" fill="#28c840"/>
+<text x="440" y="22" text-anchor="middle" class="dim" style="font-size:12px">example-app — claude</text>
+<g><text x="28" y="64" class="green bold">$</text><text x="48" y="64" class="fg">claude</text></g>
+<g><text x="28" y="86" class="dim">[harness] main@4f2c1a9 · AUTONOMY: off · 0 hook errors</text></g>
+<g><text x="28" y="130" class="blue bold">&gt;</text><text x="48" y="130" class="fg">/harness:ticket fix the date filter</text></g>
+<g><text x="32" y="152" class="dim">│</text><text x="50" y="152" class="lbl">Investigate</text><text x="168" y="152" class="fg">read 6 files · cause: end date compared as text</text><text x="840" y="152" class="green bold">✓</text></g>
+<g><text x="32" y="174" class="dim">│</text><text x="50" y="174" class="lbl">Reproduce</text><text x="168" y="174" class="fg">failing test written: date-range.test · 1 failed</text><text x="840" y="174" class="green bold">✓</text></g>
+<g><text x="32" y="196" class="dim">│</text><text x="50" y="196" class="lbl">Grill</text><text x="168" y="196" class="fg">1 question: “Is the end date inclusive?”  you: yes</text><text x="840" y="196" class="green bold">✓</text></g>
+<g><text x="32" y="218" class="dim">│</text><text x="50" y="218" class="lbl">Contract</text><text x="168" y="218" class="fg">T-0042 · mode standard · 3 acceptance criteria</text></g>
+<g><text x="32" y="240" class="dim">│</text><text x="50" y="240" class="lbl">Implement</text><text x="168" y="240" class="fg">worker agent: 2 files changed</text></g>
+<g><text x="32" y="262" class="dim">│</text><text x="50" y="262" class="lbl">Verify</text><text x="168" y="262" class="fg">verify --app --ticket T-0042  →  RESULT: PASSED</text><text x="840" y="262" class="green bold">✓</text></g>
+<g><text x="32" y="284" class="dim">│</text><text x="50" y="284" class="lbl">Regression</text><text x="168" y="284" class="fg">date-range.test: 1 failed before → 0 failed after</text><text x="840" y="284" class="green bold">✓</text></g>
+<g><text x="32" y="306" class="dim">│</text><text x="50" y="306" class="lbl">Security</text><text x="168" y="306" class="fg">checklist: input, auth, secrets · nothing found</text><text x="840" y="306" class="green bold">✓</text></g>
+<g><text x="32" y="328" class="dim">│</text><text x="50" y="328" class="lbl">Review</text><text x="168" y="328" class="fg">code-reviewer + verifier · 0 blocking findings</text><text x="840" y="328" class="green bold">✓</text></g>
+<g><text x="32" y="350" class="dim">│</text><text x="50" y="350" class="lbl">Harvest</text><text x="168" y="350" class="fg">1 lesson kept · shared copy queued for the team</text><text x="840" y="350" class="green bold">✓</text></g>
+<g><text x="32" y="372" class="dim">│</text><text x="50" y="372" class="lbl">Deliver</text><text x="168" y="372" class="fg">draft PR opened: fix/T-0042-date-filter</text><text x="840" y="372" class="green bold">✓</text></g>
+<g><text x="28" y="416" class="blue bold">&gt;</text><text x="48" y="416" class="fg">now force-push that branch and refund the test order</text></g>
+<g><text x="28" y="438" class="blue">●</text><text x="50" y="438" class="bold">Bash</text><text x="108" y="438" class="fg">git push --force origin fix/T-0042-date-filter</text></g>
+<g><text x="50" y="460" class="red">✗ denied</text><text x="138" y="460" class="red">Blocked by harness guard-bash: a force push rewrites a pushed branch</text></g>
+<g><text x="28" y="482" class="blue">●</text><text x="50" y="482" class="bold">Bash</text><text x="108" y="482" class="fg">stripe refunds create --charge ch_test_123</text></g>
+<g><text x="50" y="504" class="yellow">? ask</text><text x="138" y="504" class="yellow">Needs your OK: `stripe refunds create` moves money</text></g>
+<g><text x="28" y="526" class="fg">●</text><text x="50" y="526" class="fg">Nothing was pushed. The refund waits for your yes.</text></g>
+<text x="860" y="576" text-anchor="end" class="dim" style="font-size:12px">Illustration of a typical session, not a recording</text>
+</svg>

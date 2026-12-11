@@ -1,0 +1,24 @@
+{
+  "id": "plugin-hook-guard-bash-deny-inline-script-env-path",
+  "kind": "hook",
+  "description": "An inline python script that writes .env.development.local is denied by the `.env.*.local` entry.",
+  "hook": "{PLUGIN}/hooks/guard-bash.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 - <<'EOF'\nopen('.env.development.local', 'w').write('X=2\\n')\nEOF"
+    }
+  },
+  "fixture": {
+    "files": {
+      ".claude/harness-profile.json": "{\n  \"guards\": {\n    \"protectedPaths\": [\n      {\n        \"id\": \"env-any-local\",\n        \"glob\": \".env.*.local\",\n        \"decision\": \"deny\",\n        \"reason\": \"local env files hold secrets.\"\n      },\n      {\n        \"id\": \"env-any-dir\",\n        \"glob\": \"/**/.env\",\n        \"decision\": \"deny\",\n        \"reason\": \"env files in any folder hold secrets.\"\n      }\n    ]\n  }\n}\n"
+    }
+  },
+  "expect": {
+    "decision": "deny",
+    "reason_contains": "harness protected path `env-any-local`"
+  }
+}

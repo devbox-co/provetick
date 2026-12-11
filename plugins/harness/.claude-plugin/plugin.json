@@ -1,0 +1,20 @@
+{
+  "name": "harness",
+  "version": "0.4.0",
+  "description": "A shared engineering harness: a /ticket router over skills adapted from mattpocock/skills (debugging, TDD, specs, two-axis review) with risk-based modes and durable ticket state, guards for irreversible actions, secret scanning, and shared lessons that reach the whole team on update.",
+  "author": {
+    "name": "devbox-co"
+  },
+  "repository": "https://github.com/devbox-co/provetick",
+  "license": "MIT",
+  "keywords": [
+    "harness",
+    "tickets",
+    "hooks",
+    "verification",
+    "lessons"
+  ],
+  "metadata": {
+    "standalone": true
+  }
+}

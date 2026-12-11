@@ -1,0 +1,22 @@
+{
+  "id": "plugin-ts-legacy-glob-is-history",
+  "kind": "ticket-state",
+  "description": "tickets.legacyGlob keeps older ticket files as read-only history: validate passes and counts them, and they are never loaded.",
+  "fixture": {
+    "files": {
+      ".claude/harness-profile.json": "{\"tickets\": {\"legacyGlob\": \"archive/T-*-*.md\"}}",
+      "docs/work/archive/T-20250101-old-slug.md": "free-form legacy ticket\n"
+    }
+  },
+  "steps": [
+    {
+      "args": ["validate", "--all"],
+      "expect_exit": 0,
+      "stdout_contains": ["1 legacy file(s) kept as read-only history"]
+    },
+    {
+      "args": ["show", "T-20250101-old-slug"],
+      "expect_exit": 2
+    }
+  ]
+}

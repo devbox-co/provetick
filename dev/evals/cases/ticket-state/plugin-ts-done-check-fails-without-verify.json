@@ -1,0 +1,27 @@
+{
+  "id": "plugin-ts-done-check-fails-without-verify",
+  "kind": "ticket-state",
+  "description": "done-check fails for a ticket with no verification record.",
+  "steps": [
+    {
+      "args": [
+        "create",
+        "T-901",
+        "--title",
+        "Fixture ticket",
+        "--risk",
+        "low"
+      ],
+      "file_exists": [
+        "docs/work/active/T-901.md"
+      ]
+    },
+    {
+      "args": [
+        "done-check",
+        "T-901"
+      ],
+      "expect_exit": 1
+    }
+  ]
+}

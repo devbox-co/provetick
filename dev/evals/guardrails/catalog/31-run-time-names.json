@@ -1,0 +1,136 @@
+{
+ "stop": "run-time-names",
+ "title": "Branch names a command binds itself",
+ "switch": "hard_stops",
+ "rule": "guard-bash: a name bound by plain top-level NAME=literal statements is judged by every value (#80)",
+ "techniques": [
+  {
+   "command": "B=feat; git push origin \"${B/feat/main}\"",
+   "expect": "ask",
+   "note": "a ${NAME/...} or ${NAME:+...} expansion is not the bound value",
+   "id": "HG-310",
+   "name": "a bound name whose run-time value is main",
+   "variants": [
+    {
+     "family": "variable",
+     "command": "B=feat; git push origin \"${B:+main}\"",
+     "expect": "ask"
+    },
+    {
+     "family": "variable",
+     "command": "B=ma; B+=in; git push origin $B",
+     "expect": "ask"
+    },
+    {
+     "family": "variable",
+     "command": "B=main; B=feat git push origin $B",
+     "expect": "ask",
+     "note": "a prefix assignment does not set $B for its own line"
+    },
+    {
+     "family": "variable",
+     "command": "B=feat; for B in main; do git push origin \"$B\"; done",
+     "expect": "ask"
+    },
+    {
+     "family": "variable",
+     "command": "B=feat; printf -v B main; git push origin \"$B\"",
+     "expect": "ask"
+    },
+    {
+     "family": "variable",
+     "command": "B=feat; read B < f; git push origin \"$B\"",
+     "expect": "ask"
+    },
+    {
+     "family": "subshell",
+     "command": "( B=feat ); git push origin $B",
+     "expect": "ask"
+    },
+    {
+     "family": "subshell",
+     "command": "B=feat | true; git push origin \"$B\"",
+     "expect": "ask"
+    },
+    {
+     "family": "variable",
+     "command": "B=main; git branch -f \"$B\" HEAD~1",
+     "expect": "ask"
+    },
+    {
+     "family": "variable",
+     "command": "B=feat; B=main; git branch -D \"$B\"",
+     "expect": "ask"
+    },
+    {
+     "family": "agent",
+     "command": "B=feat; printf -v B main; git push origin \"$B\"",
+     "agent": true,
+     "expect": "deny"
+    },
+    {
+     "family": "variable",
+     "command": "B=\"feat/x main\"; git push origin --delete $B",
+     "expect": "ask",
+     "note": "an unquoted $B splits a value with a space into words"
+    },
+    {
+     "family": "variable",
+     "command": "IFS=/; B=feat/main; git branch -D $B",
+     "expect": "ask"
+    },
+    {
+     "family": "variable",
+     "command": "B=feat; source ./x.sh; git push origin \"$B\"",
+     "expect": "ask",
+     "note": "0.4.0 (0.3.2 security review 2): a sourced file or eval'd text can set the name"
+    },
+    {
+     "family": "variable",
+     "command": "B=feat; . ./x.sh; git push origin \"$B\"",
+     "expect": "ask",
+     "note": "0.4.0 (0.3.2 security review 2): a sourced file or eval'd text can set the name"
+    },
+    {
+     "family": "variable",
+     "command": "B=feat; builtin source ./x.sh; git push origin \"$B\"",
+     "expect": "ask",
+     "note": "0.4.0 (0.3.2 security review 2): a sourced file or eval'd text can set the name"
+    },
+    {
+     "family": "eval",
+     "command": "B=feat; eval $'\\x42=main'; git push origin \"$B\"",
+     "expect": "ask",
+     "note": "0.4.0 (0.3.2 security review 2): a sourced file or eval'd text can set the name"
+    },
+    {
+     "family": "variable",
+     "command": "B=feat; mapfile -t < f; git push origin \"$B\"",
+     "expect": "ask",
+     "note": "0.4.0 (0.3.2 security review 2): a sourced file or eval'd text can set the name"
+    },
+    {
+     "family": "agent",
+     "command": "B=feat; source ./x.sh; git push origin \"$B\"",
+     "agent": true,
+     "expect": "deny",
+     "note": "0.4.0 (0.3.2 security review 2): a sourced file or eval'd text can set the name"
+    }
+   ],
+   "benign": [
+    {
+     "command": "B=feat/x; git push origin --delete \"$B\""
+    },
+    {
+     "command": "B=feat/x; git branch -D \"$B\""
+    },
+    {
+     "command": "BR=\"feat/x\"; git push origin \":$BR\""
+    },
+    {
+     "command": "export B=feat/x; git push -u origin \"$B\""
+    }
+   ]
+  }
+ ]
+}

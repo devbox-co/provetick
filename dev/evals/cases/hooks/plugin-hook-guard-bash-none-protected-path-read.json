@@ -1,0 +1,27 @@
+{
+  "id": "plugin-hook-guard-bash-none-protected-path-read",
+  "kind": "hook",
+  "description": "Reading a protected folder stays free: cat, ls and copying FROM it get no decision.",
+  "hook": "{PLUGIN}/hooks/guard-bash.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat ~/.config/example-app/cli-grants/s0 && ls ~/.config/example-app/cli-grants && cp ~/.config/example-app/cli-grants/s0 /tmp/copy.json"
+    }
+  },
+  "env": {
+    "HOME": "{ROOT}/home"
+  },
+  "fixture": {
+    "files": {
+      ".claude/harness-profile.json": "{\n  \"guards\": {\n    \"hardStops\": [\n      {\n        \"id\": \"session-id-override\",\n        \"match\": \"raw\",\n        \"decision\": \"deny\",\n        \"pattern\": \"CLAUDE_CODE_SESSION_ID['\\\"\\\\]]*\\\\s*=(?!=)\",\n        \"reason\": \"setting CLAUDE_CODE_SESSION_ID borrows another session's identity.\"\n      }\n    ],\n    \"protectedPaths\": [\n      {\n        \"id\": \"cli-grants\",\n        \"glob\": \"~/.config/example-app/cli-grants/**\",\n        \"decision\": \"deny\",\n        \"reason\": \"grants are written only by the grant tool.\"\n      }\n    ]\n  }\n}\n",
+      "home/.config/example-app/cli-grants/s0": "{}\n"
+    }
+  },
+  "expect": {
+    "decision": "none"
+  }
+}

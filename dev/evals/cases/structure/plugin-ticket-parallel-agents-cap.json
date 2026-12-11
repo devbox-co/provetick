@@ -1,0 +1,8 @@
+{
+  "id": "plugin-ticket-parallel-agents-cap",
+  "kind": "structure",
+  "description": "Issues #47/#37: parallel work caps heavy agents at 4, keeps git writes with the lead and keeps workers off the full verify gate (0.4.0: the rule lives in the implement skill).",
+  "check": "contains",
+  "path": "skills/implement/SKILL.md",
+  "value": "A worker runs only its ticket's targeted checks, never the full verify gate"
+}

@@ -1,0 +1,1247 @@
+#!/usr/bin/env python3
+"""verify: the canonical verification run, in tiers, with an optional ticket record.
+
+Usage: verify [--harness] [--app] [--db] [--tiers a,b] [--all] [--changed] [--ticket T-n] [--json] [--list]
+       verify --baseline [--baseline-from DIR] [tier flags]
+       verify --fail-first --ticket T-n [--tier X | --harness | ...] [--tests PATH ...]
+
+Tiers and their checks come from the project profile (.claude/harness-profile.json):
+    "verify": {"budgetSeconds": 530,
+               "tierRules": [{"globs": ["src/**"], "tiers": ["app"]}],
+               "tiers": {"harness": [{"name": "unit", "cmd": ["python3", "-m", "unittest"], "timeout": 120}],
+                         "app":     [{"name": "lint", "cmd": ["npx", "eslint", "{changed}"], "timeout": 300}]}}
+A check entry: name, cmd (argv list, run in the project root, no shell), timeout (seconds, default 60),
+optional `required` (default true: NOT AVAILABLE makes the tier INCOMPLETE), `exitMap`
+({"<exit code>": "PASSED|FAILED|NOT AVAILABLE|NOT APPLICABLE"}) and `env` ({"NAME": "placeholder"}:
+added to that check's environment only, e.g. dummy values shared code needs at import time). The
+profile is committed, so an env value that looks like a secret (secret-scan's key prefixes and
+shapes, alone or as NAME=value) or equals an env file value is refused, as is a name verify sets
+itself (PATH, HARNESS_*) or a malformed map: the check is NOT AVAILABLE and counts as required.
+Output, --list and the failure tail show env names only, never a value. Default mapping: exit 0 PASSED,
+exit 3, a timeout or a missing program NOT AVAILABLE, any other exit FAILED. A cmd element that is
+exactly "{changed}" expands to the changed files (git diff against the merge-base with the diff
+base below; deleted files left out; plus untracked files); with no changed files that check is NOT
+APPLICABLE. The plugin's bin folder is on PATH for the commands, so `ticket-state`, `secret-scan` work
+by bare name. Every check gets HARNESS_VERIFY_BASE (the merge-base commit `{changed}` diffs against)
+and HARNESS_VERIFY_BASE_REF (the ref it came from) in its environment; an inherited value is
+dropped, and neither is set when the repo has no commit.
+
+Scoped fallback (#40, opt in per check): `scopedCommand` (argv, may hold "{changed}"), optional
+`scopedTimeout` (default: the check's timeout), `scoped` ("fallback", the default, or "always") and
+`scopedAcceptable` (default false). When the full check times out, the scopedCommand runs over the
+changed files (part of the budget is kept back for it); "always" skips the full check. Its line starts
+`SCOPED (...)`; a tier that would pass but has a scoped check is SCOPED, never PASSED: `TIER <t>: SCOPED
+(not a full run: ...)`, --json has `scoped` (and `scoped_ok`), and a recorded ticket run records the tier
+SCOPED plus an Evidence line `VERIFY SCOPED: ...`. done-check accepts a SCOPED tier only when every
+scoped check of it sets scopedAcceptable: true (verify passes `--scoped-ok <tier>` to record-verify).
+Ticket files (#65): under --ticket, a check that runs `ticket-state validate --all` fails only on this
+ticket's file, the changed files and errors that name no file; another malformed ticket file is a
+WARNING naming it. A missing dependency folder (node_modules, or verify.baselineDependencyDirs) makes the
+check that needs it NOT AVAILABLE with the fix (#66). With verify.containerPrefix set, the containers
+named <prefix>* that appeared while a check ran (a snapshot is taken right before each check) are
+stopped when that check times out or verify gets SIGINT or SIGTERM during it (#78).
+
+Diff base, first match wins:
+  1. `git config branch.<current branch>.<verify.branchBaseKey>`, when the profile names a key (a
+     git variable name, e.g. "verifyParent") and the value is set for the current branch (a stacked
+     branch names its parent branch). It must name a remote-tracking branch or another local branch:
+     HEAD, the branch itself, its own remote-tracking branch (same name), a tag, a commit id or a
+     relative expression would let a commit empty the diff.
+  2. profile `verify.baseRef` (a ref, e.g. "origin/develop").
+  3. origin/<first mainBranches entry>, else that local branch, else HEAD (the default).
+A base from 1 or 2 that does not resolve, breaks the rule above or has no merge-base with HEAD makes
+the run INCOMPLETE before any check (`[NOT AVAILABLE] verify/base`, the fix on the same line; under
+--ticket every requested tier is recorded INCOMPLETE). A base from 1 or 2 prints `VERIFY BASE <ref>
+(<where it came from>) merge-base <sha>`; the default prints nothing.
+
+Tier selection: the flags (--harness, --app, --db, --tiers a,b, --all = every tier with configured checks). With
+none: --ticket T-n uses the ticket's verify_tiers ∪ the tier floor of its scope ∪ the tiers done-check
+requires (`ticket-state show T-n --field required_tiers`: + verify.modeTiers of its mode), else harness.
+--changed adds the tier floor of the changed files (profile tierRules over the changed paths).
+A requested tier with no configured checks is INCOMPLETE, never PASSED.
+
+--ticket T-n: fingerprint (ticket scope) before and after the run, a run id printed as
+`VERIFY RUN <id>`, then `ticket-state record-verify` with HARNESS_VERIFY_RUN=<id> (the only way a
+verify result reaches a ticket; record-verify refuses any other caller). Recorded even on failure.
+PASSED only if every requested tier PASSED and the tree did not change during the run (a changed
+tree records every tier FAILED); SCOPED when the only tiers that did not pass are SCOPED.
+
+Output: `[STATUS] tier/check (N.Ns) — detail` per check (on a failure the last 40 lines of its output,
+secrets and env-file values redacted), then `TIER <t>: <result>` and `RESULT: PASSED|FAILED|INCOMPLETE|SCOPED`.
+Exit: 0 PASSED or SCOPED (done-check, not the exit code, refuses a SCOPED tier), 1 FAILED,
+3 INCOMPLETE (a required check NOT AVAILABLE, or the total budget verify.budgetSeconds ran out, or a
+configured diff base is unusable), 2 usage or nested run (HARNESS_VERIFY_RUNNING is set).
+Baseline (a tier already red on the main branch): `verify --baseline [tier flags]` runs the tiers'
+checks (this profile's) in a clean temporary worktree of the diff base ref's tip (e.g. origin/main;
+the default or a configured base, never HEAD; fetched first, a failed fetch is exit 3), or in
+--baseline-from DIR: a worktree of this repository at that tip with no change, no untracked file
+and nothing ignored outside the profile's verify.baselineDependencyDirs (e.g. ["node_modules"]).
+It saves per tier which checks fail and their failure fingerprint (harness_lib.baseline; plugin
+data, signed, no output text). A tier INCOMPLETE there is not recorded (exit 3). Prints `BASELINE <tier>: recorded <ref>@<tip>`; exit 0, 3, or 2 for usage.
+A later run whose tier FAILED is compared with the record when one exists (no record: unchanged):
+  - stale: the base ref moved, the base is another ref, or the tier's checks changed (re-record);
+  - a failing check that is new (passes on the base, other exit code, a failure line or file the
+    base lacks or has fewer of) is re-run once alone; PASSED alone = `flaky under load`, the check
+    counts PASSED and `--ticket` records an Evidence line; FAILED alone is compared again;
+  - matches: every failure is in the baseline, no required check is NOT AVAILABLE, and no failure
+    line names a file in the ticket's scope or the changed files. The tier stays FAILED (exit 1)
+    but `--ticket` records `baseline <tier>=<ref>@<tip>` and done-check accepts it while <ref> is
+    still at <tip>. `BASELINE <tier>: ...` says which case applied.
+
+Fail-first (#55; run by the lead, not the verifier): `verify --fail-first --ticket T-n` fetches the
+diff base, takes its merge-base with HEAD (the code without this branch's change), makes a
+temporary clean worktree there, copies in ONLY the branch's new or changed test files (--tests
+PATH..., else the changed files that look like tests: test_*, *_test.*, *.test.*, *.spec.*, *Test.*,
+or inside test/, tests/, __tests__/, spec/), runs one tier's checks with {changed} = those tests
+(the tier flag, else the tierRules floor of the tests, else harness) and expects them to FAIL. When
+a FAILED check's output names a copied test it appends `FAIL-FIRST: <tests> failed on <ref>@<sha>
+(<tier>/<check>)` to the ticket's evidence (ticket-state append) and exits 0. Tests that pass there
+do not prove the fix: said plainly, nothing recorded, exit 1. A failure naming none of the tests
+(an unrelated red check, a dependency missing in the clean tree), a check NOT AVAILABLE, no test
+files or an unusable base: exit 3. The temporary worktree is always removed. No verify_run stat.
+
+Stats: one verify_run per tier (tier, PASSED|FAILED|INCOMPLETE, a SCOPED tier counted INCOMPLETE,
+whole seconds) in the harness stats log (harness_lib.stats; switch `stats`). Python 3.9 stdlib only;
+no network of its own.
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+
+import argparse  # noqa: E402
+import importlib.machinery  # noqa: E402
+import importlib.util  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import signal  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
+import uuid  # noqa: E402
+
+from harness_lib import baseline as baselines, containers, depdirs, envfile, profile, stats  # noqa: E402
+import shutil  # noqa: E402
+import tempfile  # noqa: E402
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+PASSED, FAILED, NA, NAPP = "PASSED", "FAILED", "NOT AVAILABLE", "NOT APPLICABLE"
+STATUSES = (PASSED, FAILED, NA, NAPP)
+BASE_TIERS = ("harness", "app", "db")
+TAIL_LINES = 40
+PY = sys.executable or "python3"
+
+
+def _load_secret_scan():
+    path = os.path.join(HERE, "secret-scan")
+    loader = importlib.machinery.SourceFileLoader("harness_secret_scan", path)
+    spec = importlib.util.spec_from_loader("harness_secret_scan", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class Check:
+    def __init__(self, tier, name, cmd, timeout=60, required=True, exit_map=None, env=None, env_error=None,
+                 scoped_cmd=None, scoped_timeout=None, scoped_mode="fallback", scoped_error=None, scoped_ok=False):
+        self.tier, self.name, self.cmd = tier, name, cmd
+        self.timeout, self.required, self.exit_map = timeout, required, exit_map or {}
+        self.env, self.env_error = env or {}, env_error
+        self.scoped_cmd, self.scoped_timeout = scoped_cmd, scoped_timeout or timeout
+        self.scoped_mode, self.scoped_error = scoped_mode, scoped_error
+        self.scoped_ok = scoped_ok   # scopedAcceptable: done-check may accept this check's scoped result (#40)
+
+
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _plain_value(v):
+    """True for a value envfile never treats as a secret (an id, an address, a URL without credentials,
+    a path): a profile env may repeat one from the env file (e.g. a local service URL)."""
+    return bool(envfile.UUID_RE.match(v) or envfile.EMAIL_RE.match(v) or envfile.URL_NO_CRED.match(v)
+                or v.startswith(("/", "~", "./")))
+
+
+def parse_env(raw):
+    """({name: value}, None) for a check's `env` map, or ({}, why) when it is malformed or names a
+    variable verify sets itself (PATH, HARNESS_*). Never quotes a value."""
+    if raw is None:
+        return {}, None
+    if not isinstance(raw, dict):
+        return {}, "env is not an object of NAME: \"value\" strings"
+    for name, value in raw.items():
+        if not isinstance(name, str) or not ENV_NAME_RE.match(name):
+            return {}, "env name %s is not a variable name" % (name if isinstance(name, str) else "<not text>")[:60]
+        if name == "PATH" or name.upper().startswith("HARNESS_"):
+            return {}, "env %s: verify sets PATH and HARNESS_* itself; a check cannot override them" % name
+        if not isinstance(value, str):
+            return {}, "env %s: the value is not a string" % name
+    return dict(raw), None
+
+
+def parse_scoped(e, timeout):
+    """(argv or None, timeout, mode, error) for a check's scopedCommand / scopedTimeout / scoped keys."""
+    if "scopedCommand" not in e:
+        return None, timeout, "fallback", None
+    cmd = e.get("scopedCommand")
+    if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
+        return None, timeout, "fallback", "scopedCommand is not an argv list of strings"
+    mode = e.get("scoped", "fallback")
+    if mode not in ("fallback", "always"):
+        return None, timeout, "fallback", "scoped must be \"fallback\" or \"always\""
+    try:
+        t = max(1, int(e.get("scopedTimeout", timeout)))
+    except (TypeError, ValueError):
+        t = timeout
+    return cmd, t, mode, None
+
+
+def load_checks(prof):
+    """{tier: [Check]} from profile verify.tiers; malformed entries become a NOT AVAILABLE check."""
+    out = {}
+    tiers = prof.get("verify", {}).get("tiers") or {}
+    for tier, entries in tiers.items():
+        if not isinstance(tier, str) or not re.match(r"^[a-z][a-z0-9_-]*$", tier):
+            continue
+        out[tier] = []
+        for i, e in enumerate(entries if isinstance(entries, list) else []):
+            if not isinstance(e, dict):
+                out[tier].append(Check(tier, "entry-%d" % i, None))
+                continue
+            name = e.get("name") if isinstance(e.get("name"), str) and e.get("name") else "check-%d" % i
+            cmd = e.get("cmd")
+            if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
+                cmd = None
+            try:
+                timeout = max(1, int(e.get("timeout", 60)))
+            except (TypeError, ValueError):
+                timeout = 60
+            emap = {}
+            for k, v in (e.get("exitMap") or {}).items() if isinstance(e.get("exitMap"), dict) else []:
+                try:
+                    if v in STATUSES:
+                        emap[int(k)] = v
+                except (TypeError, ValueError):
+                    pass
+            env, env_error = parse_env(e.get("env"))
+            scoped_cmd, scoped_timeout, scoped_mode, scoped_error = parse_scoped(e, timeout)
+            # a bad env makes the check NOT AVAILABLE, and required: a refused env is never silent
+            required = env_error is not None or e.get("required", True) is not False
+            out[tier].append(Check(tier, name, cmd, timeout, required, emap, env, env_error,
+                                   scoped_cmd, scoped_timeout, scoped_mode, scoped_error,
+                                   e.get("scopedAcceptable") is True))
+    return out
+
+
+def tier_names(prof):
+    names = list(BASE_TIERS)
+    for t in (prof.get("verify", {}).get("tiers") or {}):
+        if isinstance(t, str) and re.match(r"^[a-z][a-z0-9_-]*$", t) and t not in names:
+            names.append(t)
+    return names
+
+
+# --------------------------------------------------------------------------- git
+
+def git(repo, *args):
+    p = subprocess.run(["git", "-c", "core.quotePath=false", *args], cwd=repo, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE)
+    return p.returncode, p.stdout.decode("utf-8", "replace").strip()
+
+
+GIT_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*$")
+
+
+class Base:
+    """The diff base: ref (as configured), sha (merge-base with HEAD), source, error (None if usable)."""
+
+    def __init__(self, ref=None, sha=None, source="default", error=None):
+        self.ref, self.sha, self.source, self.error = ref, sha, source, error
+
+
+def _commit(repo, ref):
+    rc, out = git(repo, "rev-parse", "--verify", "-q", ref + "^{commit}")
+    return out if rc == 0 and out else None
+
+
+def _not_another_branch(repo, ref, branch):
+    """Why `ref` cannot be a branch's base, or None when it names a remote-tracking branch or
+    another local branch."""
+    rc, full = git(repo, "rev-parse", "--symbolic-full-name", ref)
+    full = full.splitlines()[0].strip() if rc == 0 and full else ""
+    if not (full.startswith("refs/heads/") or full.startswith("refs/remotes/")):
+        return "is not a remote-tracking branch or another local branch"
+    if full == "refs/heads/" + branch:
+        return "is the branch itself"
+    if full.startswith("refs/remotes/") and full.split("/", 3)[-1] == branch:
+        return "is the branch's own remote-tracking branch"
+    return None
+
+
+def _explicit(repo, ref, source, fix, branch=None):
+    if ref.startswith("-") or not _commit(repo, ref):
+        return Base(ref, None, source, "verify base %s (%s) does not resolve; git fetch, or %s" % (ref, source, fix))
+    why = _not_another_branch(repo, ref, branch) if branch else None
+    if why:
+        return Base(ref, None, source, "verify base %s (%s) %s; %s" % (ref, source, why, fix))
+    rc, out = git(repo, "merge-base", ref, "HEAD")
+    if rc != 0 or not out:
+        return Base(ref, None, source, "verify base %s (%s) has no merge-base with HEAD; %s" % (ref, source, fix))
+    return Base(ref, out, source)
+
+
+def resolve_base(repo, prof):
+    """The diff base (module docstring: per-branch key, verify.baseRef, then the default chain)."""
+    v = prof.get("verify") if isinstance(prof.get("verify"), dict) else {}
+    key = v.get("branchBaseKey")
+    if isinstance(key, str) and GIT_KEY_RE.match(key):
+        rc, branch = git(repo, "symbolic-ref", "-q", "--short", "HEAD")
+        if rc == 0 and branch:
+            name = "branch.%s.%s" % (branch, key)
+            rc, val = git(repo, "config", "--get", name)
+            if rc == 0 and val.strip():
+                return _explicit(repo, val.strip(), "git config " + name,
+                                 "set the parent branch: git config %s <parent branch>" % name, branch)
+    ref = v.get("baseRef")
+    if isinstance(ref, str) and ref.strip():
+        return _explicit(repo, ref.strip(), "verify.baseRef", "fix verify.baseRef in .claude/harness-profile.json")
+    mains = [m for m in (prof.get("mainBranches") or []) if isinstance(m, str) and m]
+    first = mains[0] if mains else "main"
+    for ref in ("origin/" + first, first):
+        if _commit(repo, ref):
+            rc, out = git(repo, "merge-base", ref, "HEAD")
+            if rc == 0 and out:
+                return Base(ref, out)
+            break
+    head = _commit(repo, "HEAD")
+    return Base("HEAD", head) if head else Base()
+
+
+def changed_files(repo, base):
+    """Changed paths vs `base` (a commit, or None before the first commit), without deleted files,
+    plus untracked non-ignored files."""
+    files = set()
+    if base:
+        p = subprocess.run(["git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", "--diff-filter=d",
+                            base, "--"], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        files.update(x for x in p.stdout.decode("utf-8", "replace").split("\0") if x)
+    p = subprocess.run(["git", "ls-files", "-z", "-o", "--exclude-standard"], cwd=repo,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    files.update(x for x in p.stdout.decode("utf-8", "replace").split("\0") if x)
+    return sorted(f for f in files if os.path.lexists(os.path.join(repo, f)))
+
+
+# --------------------------------------------------------------------------- running
+
+class Ctx:
+    def __init__(self, repo, prof, budget, secret_root=None):
+        self.repo, self.prof, self.budget = repo, prof, budget
+        self.secret_root = secret_root or repo
+        self.started = time.time()
+        self._changed = None
+        self._base = None
+        self._secrets = None
+        self._literals = None
+        self.ticket = None          # --ticket T-n: ticket-state validate --all is scoped to it (#65)
+        self.scoped = []            # the Checks whose result is a scoped one (#40)
+        self._pfx = containers.prefix(prof)
+
+    def stop_containers(self, before):
+        """Stop the containers a killed check left (verify.containerPrefix, not in `before`: the snapshot
+        taken right before that check started, #78)."""
+        if not self._pfx:
+            return
+        names = containers.stop_new(self._pfx, before)
+        if names:
+            print("verify: stopped %d container(s) the killed check left running: %s"
+                  % (len(names), ", ".join(names[:10])), file=sys.stderr)
+
+    def remaining(self):
+        return self.budget - (time.time() - self.started)
+
+    def base(self):
+        if self._base is None:
+            self._base = resolve_base(self.repo, self.prof)
+        return self._base
+
+    def changed(self):
+        if self._changed is None:
+            b = self.base()
+            self._changed = [] if b.error else changed_files(self.repo, b.sha)
+        return self._changed
+
+    def _load_secrets(self):
+        if self._secrets is None:
+            self._secrets = _load_secret_scan()
+            self._secrets.configure(self.secret_root)
+            self._literals = envfile.all_values(self.secret_root)   # shadowed also values too
+        return self._secrets
+
+    def redact(self, text):
+        return self._load_secrets().redact(text, self._literals)
+
+    def env_refusal(self, c):
+        """Why check c's env cannot be injected, or None. A value that looks like a secret (a known key
+        prefix or secret shape, alone or as NAME=value) or that is one of the env file values is
+        refused: the profile is committed, so it holds placeholders only. Names only, never a value."""
+        if c.env_error:
+            return c.env_error
+        secrets = self._load_secrets()
+        local = set(v for v in self._literals if len(v) >= 8 and not _plain_value(v))
+        for name in sorted(c.env):
+            value = c.env[name]
+            types = set(secrets.find_types(value)) | set(secrets.find_types("%s=%s" % (name, value)))
+            if types:
+                return ("env %s: the value looks like a secret (%s); the profile is committed, so it holds "
+                        "placeholders only, never a real value" % (name, ", ".join(sorted(types))))
+            if value in local:
+                return ("env %s: the value is one of the env file values; the profile is committed, so it holds "
+                        "placeholders only, never a real value" % name)
+        return None
+
+    def env(self, extra=None):
+        e = dict(os.environ)
+        e.update(extra or {})
+        e.pop("HARNESS_VERIFY_RUN", None)
+        e.pop("HARNESS_VERIFY_BASE", None)
+        e.pop("HARNESS_VERIFY_BASE_REF", None)
+        b = self.base()
+        if b.sha and not b.error:
+            e["HARNESS_VERIFY_BASE"], e["HARNESS_VERIFY_BASE_REF"] = b.sha, b.ref
+        e["PATH"] = HERE + os.pathsep + e.get("PATH", "")
+        e["HARNESS_VERIFY_RUNNING"] = "1"
+        return e
+
+    def run(self, cmd, timeout, env=None, reserve=0):
+        """(rc or None on timeout, combined output, timed_out_by_budget); kills the group on timeout, and
+        stops the containers it started (#78). env: the check's own variables, added before verify's
+        (which win). reserve: seconds of the budget kept back for a scoped fallback (#40)."""
+        budget_left = int(self.remaining()) - reserve
+        limit = max(1, min(timeout, budget_left))
+        before = containers.running(self._pfx) if self._pfx else None
+        try:
+            p = subprocess.Popen(cmd, cwd=self.repo, env=self.env(env), stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError as ex:
+            return 127, "cannot start %s: %s" % (cmd[0], ex.__class__.__name__), False
+        try:
+            out, _ = p.communicate(timeout=limit)
+            return p.returncode, out.decode("utf-8", "replace"), False
+        except subprocess.TimeoutExpired:
+            _kill(p)
+            out, _ = p.communicate()
+            self.stop_containers(before)
+            return None, (out or b"").decode("utf-8", "replace"), limit < timeout
+        except BaseException:
+            _kill(p)
+            self.stop_containers(before)
+            raise
+
+
+def _kill(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        p.kill()
+
+
+def expand(cmd, changed):
+    out = []
+    for part in cmd:
+        if part == "{changed}":
+            out.extend(changed)
+        else:
+            out.append(part)
+    return out
+
+
+def last_lines(text, n=TAIL_LINES):
+    lines = [l.rstrip() for l in (text or "").splitlines()]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines[-n:]
+
+
+def _result(rc, out, c, ctx):
+    """(status, detail, tail lines, raw output, rc) for a finished run of check c."""
+    for v in sorted((v for v in c.env.values() if len(v) >= 8), key=len, reverse=True):
+        out = out.replace(v, "[REDACTED env value]")      # a check echoing its env shows no value
+    if rc in c.exit_map:
+        st = c.exit_map[rc]
+    elif rc == 0:
+        st = PASSED
+    elif rc in (3, 126, 127):
+        st = NA
+    else:
+        st = FAILED
+    lines = last_lines(ctx.redact(out))
+    if st == PASSED:
+        return st, (lines[-1].strip()[:200] if lines else "exit 0"), [], out, rc
+    return st, "exit %d" % rc, lines, out, rc
+
+
+def _run_scoped(ctx, c, why):
+    """The check's scopedCommand over the changed files, labelled SCOPED in the detail so a scoped
+    pass is never read as a full pass. why: what led here (the full run timed out, or scoped=always)."""
+    label = "SCOPED (%s; scopedCommand over the changed files, not the whole project)" % why
+    if c.scoped_error:
+        return NA, "%s: %s" % (label, c.scoped_error), [], "", None
+    cmd = c.scoped_cmd
+    if "{changed}" in cmd:
+        changed = ctx.changed()
+        if not changed:
+            return NA, "%s: no changed files to scope to" % label, [], "", None
+        cmd = expand(cmd, changed)
+    if ctx.remaining() <= 1:
+        return NA, "%s: time budget of %ds exhausted before the scoped run" % (label, ctx.budget), [], "", None
+    rc, out, _ = ctx.run(cmd, c.scoped_timeout, c.env)
+    if rc is None:
+        return NA, "%s: the scoped run timed out too (%ds)" % (label, c.scoped_timeout), last_lines(ctx.redact(out)), "", None
+    st, detail, lines, out, rc = _result(rc, out, c, ctx)
+    ctx.scoped.append(c)
+    return st, "%s: %s" % (label, detail), lines, out, rc
+
+
+def run_check_full(ctx, c):
+    if c.cmd is None:
+        return NA, "malformed check entry in the profile (needs name and a cmd argv list)", [], "", None
+    if c.env or c.env_error:
+        why = ctx.env_refusal(c)
+        if why:
+            c.required = True        # a refused env makes the tier INCOMPLETE even for an optional check
+            return NA, why, [], "", None
+    if ctx.remaining() <= 1:
+        return NA, "time budget of %ds exhausted" % ctx.budget, [], "", None
+    gone = depdirs.missing_for(ctx.repo, ctx.prof, c.cmd)
+    if gone:
+        return NA, ("%s missing in this checkout (a new worktree has none): %s" % (
+            ", ".join(gone), depdirs.fix_text(gone, _main_checkout(ctx.repo)))), [], "", None
+    cmd = c.cmd
+    if "{changed}" in cmd:
+        changed = ctx.changed()
+        if not changed:
+            return NAPP, "no changed files", [], "", None
+        cmd = expand(cmd, changed)
+    fallback = c.scoped_cmd is not None and not c.scoped_error
+    if fallback and c.scoped_mode == "always":
+        return _run_scoped(ctx, c, "profile says scoped: always")
+    reserve = min(c.scoped_timeout, int(ctx.remaining() / 2)) if fallback else 0
+    rc, out, by_budget = ctx.run(cmd, c.timeout, c.env, reserve)
+    if rc is None:
+        if fallback and ctx.remaining() > 1:
+            return _run_scoped(ctx, c, "the full check timed out")
+        why = "time budget of %ds exhausted" % ctx.budget if by_budget else "timed out after %ds" % c.timeout
+        if c.scoped_error:
+            why += "; the scoped fallback was not tried: " + c.scoped_error
+        return NA, why, last_lines(ctx.redact(out)), "", None
+    st, detail, lines, out, rc = _result(rc, out, c, ctx)
+    if st == FAILED and ctx.ticket and _is_ticket_validate_all(c.cmd):
+        return _scope_ticket_validate(ctx, c, st, detail, lines, out, rc)
+    return st, detail, lines, out, rc
+
+
+TS_NAMES = ("ticket-state", "ticket-state.py")
+ERR_LINE = re.compile(r"^(ERROR|WARN|INFO) (.*)$")
+
+
+def _is_ticket_validate_all(cmd):
+    """True for `ticket-state validate --all` (bare name, or a path to ticket-state[.py], maybe run by python3)."""
+    for i, part in enumerate(cmd):
+        if os.path.basename(part) in TS_NAMES:
+            rest = [x for x in cmd[i + 1:] if not x.startswith("-") or x == "--all"]
+            return rest[:1] == ["validate"] and "--all" in cmd[i + 1:] and "--mine" not in cmd[i + 1:]
+    return False
+
+
+def _scope_ticket_validate(ctx, c, st, detail, lines, out, rc):
+    """#65: one malformed ticket file of someone else must not fail this ticket's verify. Keep the
+    ERROR lines of this ticket's file and of the changed files (and any line that names no file, which
+    stays an error); a malformed other file becomes a warning that names it."""
+    changed = set(ctx.changed())
+    own = "%s.md" % ctx.ticket
+    mine, others, blocks = [], [], []
+    for ln in ctx.redact(out).splitlines():
+        m = ERR_LINE.match(ln)
+        if m and m.group(1) == "ERROR":
+            blocks.append(m.group(2))
+    if not blocks:
+        return st, detail, lines, out, rc
+    for text in blocks:
+        head = text.split(": ", 1)[0].strip()
+        if head.endswith(".md") and os.path.basename(head) != own and head not in changed:
+            others.append(head)
+        elif text.startswith("dependency cycle:") and ctx.ticket not in text:
+            others.append(text[:80])
+        else:
+            mine.append(text)
+    if mine or not others:
+        return st, detail, lines, out, rc
+    names = ", ".join(sorted(set(others))[:5])
+    return PASSED, ("WARNING: %d other ticket file(s) are malformed (not this ticket, not changed here): %s; "
+                    "fix them with ticket-state validate --all" % (len(others), names)), [], out, rc
+
+
+def _main_checkout(repo):
+    common = _common_dir(repo)
+    if common and os.path.basename(common) == ".git":
+        main = os.path.dirname(common)
+        return main if os.path.realpath(main) != os.path.realpath(repo) else None
+    return None
+
+
+def tier_status(results, configured, scoped=()):
+    """PASSED | FAILED | INCOMPLETE | SCOPED for a list of (check, status); scoped: the Checks whose
+    result is a scoped one (#40), which make a tier that would pass SCOPED."""
+    if not configured:
+        return "INCOMPLETE"
+    if any(st == FAILED for _, st in results):
+        return "FAILED"
+    if any(st == NA and c.required for c, st in results):
+        return "INCOMPLETE"
+    if any(c in scoped for c, _ in results):
+        return "SCOPED"
+    return "PASSED"
+
+
+def overall(statuses):
+    if "FAILED" in statuses:
+        return "FAILED", 1
+    if "INCOMPLETE" in statuses:
+        return "INCOMPLETE", 3
+    if "SCOPED" in statuses:
+        return "SCOPED", 0
+    return "PASSED", 0
+
+
+def run_ticket_state(repo, *args, env=None):
+    tool = os.path.join(HERE, "ticket-state")
+    e = dict(os.environ)
+    e.pop("HARNESS_VERIFY_RUN", None)
+    e.pop("HARNESS_VERIFY_RUNNING", None)
+    e["TICKET_STATE_ROOT"] = repo
+    e.update(env or {})
+    p = subprocess.run([PY, tool, *args], cwd=repo, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return p.returncode, p.stdout.decode("utf-8", "replace").strip(), p.stderr.decode("utf-8", "replace").strip()
+
+
+# --------------------------------------------------------------------------- baselines
+
+def tier_entries(prof, tier):
+    tiers = prof.get("verify", {}).get("tiers") or {}
+    return tiers.get(tier) if isinstance(tiers, dict) else None
+
+
+def _vs_base(rec, c, rc, items):
+    """Why a failed check is new against the baseline record, or None when it is known."""
+    bc = rec["checks"].get(c.name)
+    where = "%s@%s" % (rec["ref"], rec["tip"][:12])
+    if not isinstance(bc, dict):
+        return "it does not fail on %s" % where
+    if bc.get("exit") != rc:
+        return "exit %s, on %s exit %s" % (rc, where, bc.get("exit"))
+    if not items:
+        return "its output names no repo file and no failure line, so it cannot be compared"
+    new = baselines.new_items(items, bc.get("items") if isinstance(bc.get("items"), dict) else {})
+    if new:
+        return "%s not on %s" % (baselines.describe_new(new), where)
+    return None
+
+
+def compare_tier(ctx, t, rows, touch, quiet):
+    """Compare the FAILED checks of tier t (rows: [check, status, detail, secs, lines, out, rc], updated
+    in place by a lone re-run) with its baseline. None when there is no record, else an info dict:
+    status stale|new|scope|incomplete|matches, detail, ref, tip, flaky [check names]."""
+    rec = baselines.load(ctx.repo, t)
+    if rec is None:
+        return None
+    base = ctx.base()
+    info = {"status": "stale", "ref": rec["ref"], "tip": rec["tip"], "flaky": [], "detail": ""}
+    tip = baselines.tip_of(ctx.repo, rec["ref"])
+    if rec["ref"] != base.ref:
+        info["detail"] = "recorded for %s, the diff base is now %s" % (rec["ref"], base.ref)
+    elif tip != rec["tip"]:
+        info["detail"] = "recorded at %s@%s, %s is now at %s" % (rec["ref"], rec["tip"][:12], rec["ref"],
+                                                                 (tip or "nothing")[:12])
+    elif rec.get("config") != baselines.config_hash(tier_entries(ctx.prof, t)):
+        info["detail"] = "the tier's checks changed since it was recorded"
+    if info["detail"]:
+        info["detail"] += "; re-record: verify --baseline --tiers %s" % t
+        return info
+    files = baselines.repo_files(ctx.repo)
+    new, touched = [], set()
+    for row in rows:
+        c = row[0]
+        if row[1] != FAILED:
+            continue
+        items, ffiles = baselines.failure_items(ctx.redact(row[5]), ctx.repo, files)
+        why = _vs_base(rec, c, row[6], items)
+        if why:
+            # a newly failing check is re-run alone once before it is called new (load can fail it)
+            t0 = time.time()
+            st2, d2, l2, o2, rc2 = run_check_full(ctx, c)
+            secs = time.time() - t0
+            if st2 == PASSED:
+                row[1:5] = [PASSED, "flaky under load: FAILED in the run (%s), PASSED alone on a re-run" % why,
+                            row[3] + secs, []]
+                info["flaky"].append(c.name)
+            elif st2 == FAILED:
+                items2, ffiles2 = baselines.failure_items(ctx.redact(o2), ctx.repo, files)
+                why2 = _vs_base(rec, c, rc2, items2)
+                row[1:7] = [FAILED, "exit %d (re-run alone: %s)" % (rc2, why2 or "matches the baseline"),
+                            row[3] + secs, l2, o2, rc2]
+                ffiles, why = ffiles2, why2
+            else:
+                row[2] = "%s (re-run alone: %s)" % (row[2], d2)
+            if not quiet:
+                print("[%s] %s/%s (%.1fs) — %s" % (row[1], c.tier, c.name, secs, row[2]))
+                sys.stdout.flush()
+        if row[1] == FAILED:
+            if why:
+                new.append("%s/%s: %s" % (t, c.name, why))
+            touched.update(f for f in ffiles if f in touch)
+    where = "%s@%s" % (rec["ref"], rec["tip"][:12])
+    if not any(r[1] == FAILED for r in rows):
+        info["status"], info["detail"] = "matches", "no failure left after the lone re-run"
+    elif new:
+        info["status"], info["detail"] = "new", "new failure: " + "; ".join(new)
+    elif touched:
+        info["status"] = "scope"
+        info["detail"] = ("the failures known on %s name files this change touches (scope or changed): %s"
+                          % (where, ", ".join(sorted(touched)[:5])))
+    elif any(r[1] == NA and r[0].required for r in rows):
+        info["status"], info["detail"] = "incomplete", "a required check is NOT AVAILABLE"
+    else:
+        n = len([r for r in rows if r[1] == FAILED])
+        info["status"] = "matches"
+        info["detail"] = ("FAILED as on %s (%d check%s, every failure known there, none naming a changed or "
+                          "scope file); done-check accepts it while %s stays at %s"
+                          % (where, n, "" if n == 1 else "s", rec["ref"], rec["tip"][:12]))
+    return info
+
+
+def _common_dir(path):
+    rc, out = git(path, "rev-parse", "--git-common-dir")
+    return os.path.realpath(os.path.join(path, out)) if rc == 0 and out else None
+
+
+def _baseline_from_problem(repo, prof, tree, tip):
+    """Why DIR cannot hold a baseline, or None: it must be a worktree of this same repository with
+    HEAD at the base tip, no change, no untracked file, and nothing ignored outside the profile's
+    verify.baselineDependencyDirs (installed dependencies such as node_modules). Anything else in
+    it could change what the checks report and so what a ticket is excused for."""
+    if not os.path.isdir(tree) or not _common_dir(tree) or _common_dir(tree) != _common_dir(repo):
+        return "is not a worktree of this repository (git worktree add --detach <dir> %s)" % tip[:12]
+    rc, head = git(tree, "rev-parse", "HEAD")
+    if rc != 0 or head != tip:
+        return "is not at the base tip %s; check that commit out there" % tip[:12]
+    v = prof.get("verify") if isinstance(prof.get("verify"), dict) else {}
+    deps = v.get("baselineDependencyDirs")
+    deps = [d.strip("/") for d in deps if isinstance(d, str) and d.strip("/") and ".." not in d.split("/")] \
+        if isinstance(deps, list) else []
+    rc, status = git(tree, "status", "--porcelain", "--ignored", "--untracked-files=normal")
+    if rc != 0:
+        return "cannot be read with git status"
+    for line in status.splitlines():
+        code, path = line[:2], line[3:].strip().strip('"').rstrip("/")
+        if code == "!!" and any(path == d or path.startswith(d + "/") for d in deps):
+            continue
+        what = "ignored" if code == "!!" else "untracked" if code == "??" else "changed"
+        return ("has %s %s; a baseline tree holds only the base commit and the dependency folders the "
+                "profile names in verify.baselineDependencyDirs" % (what, path))
+    return None
+
+
+def run_baseline(a, repo, prof, checks, tiers, budget):
+    ctx0 = Ctx(repo, prof, budget)
+    base = ctx0.base()
+    if base.error:
+        print("[%s] verify/base (0.0s) — %s" % (NA, base.error))
+        return 3
+    if not base.ref or base.ref == "HEAD":
+        print("[%s] verify/baseline (0.0s) — no base branch to record from (origin/<main branch>, the main "
+              "branch, verify.baseRef or the branch's configured parent)" % NA)
+        return 3
+    tip, why = baselines.fetch_tip(repo, base.ref)
+    if not tip:
+        print("[%s] verify/baseline (0.0s) — %s; a baseline must be of the base ref's current tip" % (NA, why))
+        return 3
+    tmp, tree = None, None
+    if a.baseline_from:
+        tree = os.path.abspath(a.baseline_from)
+        why = _baseline_from_problem(repo, prof, tree, tip)
+        if why:
+            print("[%s] verify/baseline (0.0s) — --baseline-from %s" % (NA, why))
+            return 3
+    else:
+        tmp = tempfile.mkdtemp(prefix="harness-baseline-")
+        tree = os.path.join(tmp, "tree")
+        rc, _ = git(repo, "worktree", "add", "--detach", "-q", tree, tip)
+        if rc != 0:
+            shutil.rmtree(tmp, ignore_errors=True)
+            print("[%s] verify/baseline (0.0s) — cannot create a worktree at %s@%s" % (NA, base.ref, tip[:12]))
+            return 3
+    code = 0
+    try:
+        ctx = Ctx(tree, prof, budget, secret_root=repo)
+        ctx._base, ctx._changed = Base(base.ref, tip, base.source), []
+        files = baselines.repo_files(tree)
+        print("BASELINE FROM %s@%s (%s)" % (base.ref, tip[:12], "--baseline-from" if a.baseline_from
+                                             else "a temporary clean worktree"))
+        os.environ["HARNESS_VERIFY_RUNNING"] = "1"
+        for t in tiers:
+            rows = []
+            for c in checks.get(t, []):
+                t0 = time.time()
+                try:
+                    st, detail, _, out, rc = run_check_full(ctx, c)
+                except Exception as e:  # one crashing check must not hide the others
+                    st, detail, out, rc = NA, "check crashed: %s" % e.__class__.__name__, "", None
+                rows.append((c, st, out, rc))
+                print("[%s] %s/%s (%.1fs) — %s" % (st, t, c.name, time.time() - t0, detail))
+                sys.stdout.flush()
+            st = tier_status([(c, s) for c, s, _, _ in rows], bool(checks.get(t)))
+            if st == "INCOMPLETE" or any(s == NA and c.required for c, s, _, _ in rows):
+                print("BASELINE %s: not recorded: INCOMPLETE on %s@%s (a check could not run there; record from "
+                      "a prepared clean checkout: verify --baseline --baseline-from <dir>)" % (t, base.ref, tip[:12]))
+                code = 3
+                continue
+            rec = {"tier": t, "ref": base.ref, "tip": tip, "config": baselines.config_hash(tier_entries(prof, t)),
+                   "at": baselines.now_iso(), "result": st, "checks": {}}
+            for c, s, out, rc in rows:
+                if s == FAILED:
+                    items, ffiles = baselines.failure_items(ctx.redact(out), tree, files)
+                    rec["checks"][c.name] = {"exit": rc, "items": items, "files": ffiles}
+            baselines.save(repo, rec)
+            print("BASELINE %s: recorded %s@%s: %s (%d failing check%s)" % (
+                t, base.ref, tip[:12], st, len(rec["checks"]), "" if len(rec["checks"]) == 1 else "s"))
+    finally:
+        if tmp:
+            git(repo, "worktree", "remove", "--force", tree)
+            shutil.rmtree(tmp, ignore_errors=True)
+            git(repo, "worktree", "prune")
+    return code
+
+
+# --------------------------------------------------------------------------- fail-first
+
+TEST_NAME = re.compile(r"^(?:test_.+|.+[._-](?:test|tests|spec))\.[A-Za-z0-9]+$|^.+(?:Test|Tests|Spec)\.[A-Za-z0-9]+$")
+TEST_DIRS = ("test", "tests", "__tests__", "spec", "specs")
+# a line that reports a pass (pytest PASSED, unittest "... ok", jest PASS, vitest ✓, go "ok") is no
+# evidence that a test failed, even when it names one
+PASS_LINE = re.compile(r"(?i)\bpass(?:ed|es)?\b|\.\.\. ok\b|^\s*ok\b|\u2713|\u2714")
+EVIDENCE_TESTS = 10
+
+
+def is_test_path(rel):
+    """A test file by name (test_x.py, x_test.go, x.test.ts, x.spec.js, XTest.java) or by folder
+    (test/, tests/, __tests__/, spec/: their helpers and fixtures belong to the tests too)."""
+    parts = rel.split("/")
+    return bool(TEST_NAME.match(parts[-1])) or any(p in TEST_DIRS for p in parts[:-1])
+
+
+def _test_args(repo, paths):
+    """(repo-relative files, None) for --tests, or (None, why)."""
+    out, secrets = [], _load_secret_scan()
+    for p in paths:
+        full = os.path.realpath(os.path.abspath(p))
+        rel = os.path.relpath(full, os.path.realpath(repo)).replace(os.sep, "/")
+        if rel.startswith("../") or rel == ".." or os.path.isabs(rel) or rel.split("/")[0] == ".git":
+            return None, "--tests %s is outside the repository" % p
+        if not os.path.isfile(full):
+            return None, "--tests %s is not a file in the working tree" % p
+        if secrets.is_env_file(rel):
+            return None, "--tests %s is an env file; it is never copied" % p
+        if rel not in out:
+            out.append(rel)
+    return out, None
+
+
+def run_fail_first(a, repo, prof, checks, names, tier, tests, budget):
+    """verify --fail-first: copy the branch's new or changed test files (only those) into a temporary
+    clean worktree of the base (the merge-base of the fetched diff base with HEAD), run the tier's
+    checks there with {changed} = those tests, and expect them to fail. Records `FAIL-FIRST: ...` in
+    the ticket evidence when a failing check's output names a copied test. Exit 0 recorded, 1 the
+    tests pass on the base, 3 could not tell (see the module docstring)."""
+    ctx0 = Ctx(repo, prof, budget)
+    base = ctx0.base()
+    if base.error:
+        print("[%s] verify/base (0.0s) — %s" % (NA, base.error))
+        return 3
+    if not base.ref or base.ref == "HEAD":
+        print("[%s] verify/fail-first (0.0s) — no base branch to run on (origin/<main branch>, the main branch, "
+              "verify.baseRef or the branch's configured parent)" % NA)
+        return 3
+    tip, why = baselines.fetch_tip(repo, base.ref)
+    if not tip:
+        print("[%s] verify/fail-first (0.0s) — %s; fail-first runs on the fetched base" % (NA, why))
+        return 3
+    rc, mb = git(repo, "merge-base", tip, "HEAD")
+    if rc != 0 or not re.match(r"^[0-9a-f]{40}$", mb or ""):
+        print("[%s] verify/fail-first (0.0s) — %s@%s has no merge-base with HEAD" % (NA, base.ref, tip[:12]))
+        return 3
+    where = "%s@%s" % (base.ref, mb[:12])
+    if tests is None:
+        tests = [f for f in changed_files(repo, mb) if is_test_path(f) and os.path.isfile(os.path.join(repo, f))
+                 and not _load_secret_scan().is_env_file(f)]
+    if not tests:
+        print("[%s] verify/fail-first (0.0s) — no new or changed test files against %s; name them with "
+              "--tests <paths>" % (NA, where))
+        return 3
+    if tier is None:      # no tier flag: the tier floor of the tests (profile tierRules), else harness
+        floor = [t for t in profile.tiers_for_paths(prof, tests) if t in names and checks.get(t)]
+        if len(floor) > 1:
+            print("[%s] verify/fail-first (0.0s) — the tests fall under tiers %s; name one with --tier"
+                  % (NA, ", ".join(floor)))
+            return 3
+        tier = floor[0] if floor else "harness"
+    if not checks.get(tier):
+        print("[%s] %s/(none) (0.0s) — no checks configured for tier %s in the profile" % (NA, tier, tier))
+        return 3
+    tmp = tempfile.mkdtemp(prefix="harness-fail-first-")
+    tree = os.path.join(tmp, "tree")
+    try:
+        rc, _ = git(repo, "worktree", "add", "--detach", "-q", tree, mb)
+        if rc != 0:
+            print("[%s] verify/fail-first (0.0s) — cannot create a worktree at %s" % (NA, where))
+            return 3
+        for rel in tests:
+            dest = os.path.join(tree, rel)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copy2(os.path.join(repo, rel), dest)
+        print("FAIL-FIRST ON %s: %d test file%s copied into a temporary clean worktree: %s" % (
+            where, len(tests), "" if len(tests) == 1 else "s", ", ".join(tests)))
+        ctx = Ctx(tree, prof, budget, secret_root=repo)
+        ctx._base, ctx._changed = Base(base.ref, mb, base.source), list(tests)
+        os.environ["HARNESS_VERIFY_RUNNING"] = "1"
+        failed_named, failed_other, missing = [], [], []
+        wanted = set(tests)
+        for c in checks[tier]:
+            t0 = time.time()
+            try:
+                st, detail, lines, out, _ = run_check_full(ctx, c)
+            except Exception as e:  # one crashing check must not hide the others
+                st, detail, lines, out = NA, "check crashed: %s" % e.__class__.__name__, [], ""
+            print("[%s] %s/%s (%.1fs) — %s" % (st, tier, c.name, time.time() - t0, detail))
+            for ln in lines if st in (FAILED, NA) else []:
+                print("    | " + ln)
+            sys.stdout.flush()
+            if st == FAILED:
+                kept = "\n".join(l for l in ctx.redact(out).splitlines() if not PASS_LINE.search(l))
+                named = baselines.failure_items(kept, tree, wanted)[1]
+                if named:
+                    failed_named.append((c.name, named))
+                else:
+                    failed_other.append(c.name)
+            elif st == NA and c.required:
+                missing.append(c.name)
+    finally:
+        git(repo, "worktree", "remove", "--force", tree)
+        shutil.rmtree(tmp, ignore_errors=True)
+        git(repo, "worktree", "prune")
+    if failed_named:
+        named = []
+        for _, files in failed_named:
+            named += [f for f in files if f not in named]
+        shown = ", ".join(named[:EVIDENCE_TESTS]) + (" (+%d more)" % (len(named) - EVIDENCE_TESTS)
+                                                      if len(named) > EVIDENCE_TESTS else "")
+        line = "FAIL-FIRST: %s failed on %s (%s)" % (shown, where, ", ".join(
+            "%s/%s" % (tier, n) for n, _ in failed_named))
+        print(line)
+        quiet = [f for f in tests if f not in named]
+        if quiet:
+            print("NOTE: not named in any failure (helpers, or tests that pass on the base): %s" % ", ".join(quiet))
+        rc, out, err = run_ticket_state(repo, "append", a.ticket, "evidence", line)
+        print("RECORD %s: %s" % ("ok" if rc == 0 else "FAILED", out or err))
+        return 0 if rc == 0 else 3
+    if failed_other:
+        print("FAIL-FIRST NOT SHOWN: %s failed on %s, but its output names none of the copied tests, so it "
+              "cannot tell that the tests are what failed (an unrelated red check, or a missing dependency in "
+              "the clean worktree)" % (", ".join("%s/%s" % (tier, n) for n in failed_other), where))
+        return 3
+    if missing:
+        print("FAIL-FIRST NOT SHOWN: %s could not run on %s (NOT AVAILABLE)" % (
+            ", ".join("%s/%s" % (tier, n) for n in missing), where))
+        return 3
+    print("FAIL-FIRST NOT SHOWN: the tests PASSED on %s, without the change; they do not prove the fix "
+          "(nothing recorded)" % where)
+    return 1
+
+
+def find_repo(a):
+    if a.repo:
+        return os.path.abspath(a.repo)
+    for base in (os.getcwd(), os.environ.get("CLAUDE_PROJECT_DIR") or ""):
+        if base and os.path.isdir(base):
+            rc, out = git(base, "rev-parse", "--show-toplevel")
+            if rc == 0 and out:
+                return out
+    return None
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    ap = argparse.ArgumentParser(prog="verify", description="Canonical verification in tiers from the profile.",
+                                 allow_abbrev=False)
+    for t in BASE_TIERS:
+        ap.add_argument("--" + t, action="store_true")
+    ap.add_argument("--tiers", "--tier", default="")
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--changed", action="store_true")
+    ap.add_argument("--ticket", metavar="T-n")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--baseline", action="store_true")
+    ap.add_argument("--baseline-from", metavar="DIR", default=None)
+    ap.add_argument("--fail-first", action="store_true")
+    ap.add_argument("--tests", nargs="+", metavar="PATH", default=None)
+    ap.add_argument("--repo", default=None, help=argparse.SUPPRESS)
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 2 if e.code else 0
+    repo = find_repo(a)
+    if not repo or not os.path.isdir(repo):
+        print("usage error: not inside a git repository", file=sys.stderr)
+        return 2
+    prof = profile.load(repo)
+    perr = profile.errors(repo)
+    if perr:
+        print("usage error: %s (.claude/harness-profile.json)" % perr, file=sys.stderr)
+        return 2
+    checks = load_checks(prof)
+    names = tier_names(prof)
+    try:
+        budget = max(2, int(prof.get("verify", {}).get("budgetSeconds", 530)))
+    except (TypeError, ValueError):
+        budget = 530
+    if a.list:
+        for t in names:
+            for c in checks.get(t, []):
+                print("%-8s %-16s %s%s (timeout %ds)%s" % (
+                    t, c.name, " ".join(c.cmd or ["<malformed>"]), "" if c.required else " [optional]", c.timeout,
+                    " env: " + ",".join(sorted(c.env)) if c.env else " env: <malformed>" if c.env_error else ""))
+            if not checks.get(t):
+                print("%-8s %-16s (no checks configured: the tier is INCOMPLETE)" % (t, "-"))
+        print("Total budget %ds. Exit 0 PASSED or SCOPED, 1 FAILED, 3 INCOMPLETE, 2 usage." % budget)
+        return 0
+    if os.environ.get("HARNESS_VERIFY_RUNNING"):
+        print("verify: refusing a nested run (HARNESS_VERIFY_RUNNING is set)", file=sys.stderr)
+        return 2
+    if a.baseline_from and not a.baseline:
+        print("usage error: --baseline-from needs --baseline", file=sys.stderr)
+        return 2
+    if a.baseline and (a.ticket or a.changed or a.json or a.fail_first):
+        print("usage error: --baseline takes tier flags (and --baseline-from) only", file=sys.stderr)
+        return 2
+    if a.tests is not None and not a.fail_first:
+        print("usage error: --tests needs --fail-first", file=sys.stderr)
+        return 2
+    if a.fail_first and (not a.ticket or a.changed or a.json or a.all):
+        print("usage error: --fail-first needs --ticket T-n and takes one tier flag and --tests only",
+              file=sys.stderr)
+        return 2
+    requested = [t for t in BASE_TIERS if getattr(a, t)]
+    for t in [x.strip() for x in a.tiers.split(",") if x.strip()]:
+        if t not in names:
+            print("usage error: unknown tier %s (configured: %s)" % (t, ", ".join(names)), file=sys.stderr)
+            return 2
+        if t not in requested:
+            requested.append(t)
+    if a.all:
+        requested += [t for t in names if checks.get(t) and t not in requested]
+    if a.baseline:
+        return run_baseline(a, repo, prof, checks, [t for t in names if t in (requested or ["harness"])], budget)
+    if a.fail_first:
+        return _fail_first_main(a, repo, prof, checks, names, requested, budget)
+    run_id, fp0 = None, None
+    ctx = Ctx(repo, prof, budget)
+    if a.ticket:
+        if not re.match(r"^[A-Za-z][A-Za-z0-9]*-\d+$", a.ticket):
+            print("usage error: --ticket needs <prefix>-<digits>", file=sys.stderr)
+            return 2
+        rc, fp0, err = run_ticket_state(repo, "fingerprint", "--scope", a.ticket)
+        if rc != 0:
+            print("usage error: %s" % (err or "cannot fingerprint %s" % a.ticket), file=sys.stderr)
+            return 2
+        if not requested:
+            rc, tiers_txt, _ = run_ticket_state(repo, "show", a.ticket, "--field", "verify_tiers")
+            rc2, scope_txt, _ = run_ticket_state(repo, "show", a.ticket, "--field", "scope_paths")
+            rc3, req_txt, _ = run_ticket_state(repo, "show", a.ticket, "--field", "required_tiers")
+            want = set(x for x in tiers_txt.split(",") if x.strip()) if rc == 0 else set()
+            want |= set(x for x in req_txt.split(",") if x.strip()) if rc3 == 0 else set()
+            scope = [x.strip() for x in scope_txt.split(",") if x.strip()] if rc2 == 0 else []
+            want |= set(profile.tiers_for_paths(prof, _scope_paths(repo, scope)))
+            requested = [t for t in names if t in want]
+        run_id = str(uuid.uuid4())
+        ctx.ticket = a.ticket
+        if not a.json:
+            print("VERIFY RUN %s" % run_id)
+    if a.changed:
+        for t in profile.tiers_for_paths(prof, ctx.changed()):
+            if t in names and t not in requested:
+                requested.append(t)
+    if not requested:
+        requested = ["harness"]
+    tiers = [t for t in names if t in requested]
+    os.environ["HARNESS_VERIFY_RUNNING"] = "1"
+    results = []
+    base = ctx.base()
+    if not a.json and base.source != "default" and not base.error:
+        print("VERIFY BASE %s (%s) merge-base %s" % (base.ref, base.source, base.sha[:12]))
+    if base.error and not a.json:
+        print("[%s] verify/base (0.0s) — %s" % (NA, base.error))
+    compared, touch = {}, None
+    for t in tiers if not base.error else []:
+        tier_checks = checks.get(t, [])
+        if not tier_checks and not a.json:
+            print("[%s] %s/(none) (0.0s) — no checks configured for tier %s in the profile" % (NA, t, t))
+        rows = []
+        for c in tier_checks:
+            t0 = time.time()
+            try:
+                st, detail, lines, out, rc = run_check_full(ctx, c)
+            except Exception as e:  # one crashing check must not hide the others
+                st, detail, lines, out, rc = NA, "check crashed: %s" % e.__class__.__name__, [], "", None
+            secs = time.time() - t0
+            if st == NA and not c.required:
+                detail = "(optional) " + detail
+            rows.append([c, st, detail, secs, lines, out, rc])
+            if not a.json:
+                print("[%s] %s/%s (%.1fs) — %s" % (st, c.tier, c.name, secs, detail))
+                if st in (FAILED, NA) and lines:
+                    for ln in lines:
+                        print("    | " + ln)
+                sys.stdout.flush()
+        if any(r[1] == FAILED for r in rows) and baselines.load(repo, t) is not None:
+            if touch is None:
+                touch = set(ctx.changed())
+                if a.ticket:
+                    rc2, scope_txt, _ = run_ticket_state(repo, "show", a.ticket, "--field", "scope_paths")
+                    scope = [x.strip() for x in scope_txt.split(",") if x.strip()] if rc2 == 0 else []
+                    touch.update(_scope_paths(repo, scope))
+            info = compare_tier(ctx, t, rows, touch, a.json)
+            if info is not None:
+                compared[t] = info
+                if not a.json:
+                    print("BASELINE %s: %s — %s" % (t, info["status"], info["detail"]))
+        results.extend(tuple(r[:5]) for r in rows)
+    scoped = set(ctx.scoped)
+    per_tier = {t: tier_status([(c, st) for c, st, *_ in results if c.tier == t], bool(checks.get(t)), scoped)
+                for t in tiers}
+    if base.error:
+        per_tier = {t: "INCOMPLETE" for t in tiers}
+    tree_changed = False
+    record = None
+    if a.ticket:
+        rc, fp1, err = run_ticket_state(repo, "fingerprint", "--scope", a.ticket)
+        tree_changed = rc != 0 or fp1 != fp0
+        if tree_changed:
+            per_tier = {t: "FAILED" for t in per_tier}
+    accepted = {t: "%s@%s" % (i["ref"], i["tip"]) for t, i in compared.items()
+                if i["status"] == "matches" and per_tier.get(t) == "FAILED" and not tree_changed}
+    flaky = ["%s/%s" % (t, n) for t, i in compared.items() for n in i["flaky"]]
+    scoped_names = ["%s/%s" % (c.tier, c.name) for c in ctx.scoped]
+    scoped_ok = [t for t in tiers if per_tier[t] == "SCOPED"
+                 and all(c.scoped_ok for c in ctx.scoped if c.tier == t)]
+    word, code = overall(list(per_tier.values()))
+    for t in tiers:
+        secs = sum(s for c, _, _, s, _ in results if c.tier == t)
+        res = "INCOMPLETE" if per_tier[t] == "SCOPED" else per_tier[t]   # the stats enum has no SCOPED
+        stats.record("verify_run", root=repo, tier=t, result=res, seconds=int(round(secs)))
+    if a.ticket:
+        _, head = git(repo, "rev-parse", "HEAD")
+        head = head if re.match(r"^[0-9a-f]{40}$", head or "") else "none"
+        cmd = "verify " + " ".join(["--tiers", ",".join(tiers), "--ticket", a.ticket] + (["--json"] if a.json else []))
+        extra = []
+        if accepted:
+            extra += ["--baseline", ",".join("%s=%s" % kv for kv in sorted(accepted.items()))]
+        if flaky and not tree_changed:
+            extra += ["--flaky", ",".join(flaky)]
+        if scoped_ok:
+            extra += ["--scoped-ok", ",".join(scoped_ok)]
+        rc, out, err = run_ticket_state(
+            repo, "record-verify", a.ticket, "--result", word,
+            "--tiers", ",".join("%s=%s" % kv for kv in per_tier.items()), "--fingerprint", fp0,
+            "--head", head, "--command", cmd.strip(), "--run-id", run_id,
+            "--tree-changed", "yes" if tree_changed else "no", *extra, env={"HARNESS_VERIFY_RUN": run_id})
+        record = {"ok": rc == 0, "detail": out or err}
+        if rc != 0:
+            code = 1
+        if ctx.scoped and rc == 0:
+            run_ticket_state(repo, "append", a.ticket, "evidence",
+                             "VERIFY SCOPED: %s ran over the changed files only (the full check timed out or the "
+                             "profile says scoped); not a whole-project result%s" % (", ".join(scoped_names),
+                             "; scopedAcceptable for tier %s" % ", ".join(scoped_ok) if scoped_ok else ""))
+    if a.json:
+        doc = {"checks": [{"tier": c.tier, "name": c.name, "status": st, "detail": d,
+                           "seconds": round(s, 1), "required": c.required, "tail": ln}
+                          for c, st, d, s, ln in results],
+               "tiers": per_tier, "result": word, "exit": code, "run_id": run_id,
+               "tree_changed": tree_changed if a.ticket else None, "record": record}
+        if ctx.scoped:
+            doc["scoped"] = scoped_names
+            doc["scoped_ok"] = scoped_ok
+        if base.source != "default":
+            doc["base"] = {"ref": base.ref, "sha": base.sha, "source": base.source, "error": base.error}
+        if compared:
+            doc["baseline"] = compared
+        print(json.dumps(doc, indent=2))
+    else:
+        for t in tiers:
+            sc = ["%s/%s" % (c.tier, c.name) for c in ctx.scoped if c.tier == t]
+            why = ("not a full run: %s ran over the changed files only; %s" % (", ".join(sc),
+                   "scopedAcceptable: done-check accepts it" if t in scoped_ok
+                   else "done-check does not accept it as a full pass") if sc else "")
+            print("TIER %s: %s%s" % (t, per_tier[t], " (%s)" % why if why else ""))
+        if a.ticket:
+            if tree_changed:
+                print("TREE CHANGED during the run: every tier recorded FAILED; re-run on a still tree")
+            print("RECORD %s: %s" % ("ok" if record["ok"] else "FAILED", record["detail"]))
+        print("RESULT: %s" % word)
+    return code
+
+
+def _fail_first_main(a, repo, prof, checks, names, requested, budget):
+    """Usage checks for --fail-first, then run_fail_first."""
+    if not re.match(r"^[A-Za-z][A-Za-z0-9]*-\d+$", a.ticket):
+        print("usage error: --ticket needs <prefix>-<digits>", file=sys.stderr)
+        return 2
+    rc, _, err = run_ticket_state(repo, "show", a.ticket, "--field", "status")
+    if rc != 0:
+        print("usage error: %s" % (err or "no ticket %s" % a.ticket), file=sys.stderr)
+        return 2
+    tests = None
+    if a.tests is not None:
+        tests, why = _test_args(repo, a.tests)
+        if why:
+            print("usage error: %s" % why, file=sys.stderr)
+            return 2
+    if len(requested) > 1:
+        print("usage error: --fail-first runs one tier; name one (--tier <name>)", file=sys.stderr)
+        return 2
+    os.environ["HARNESS_VERIFY_RUNNING"] = "1"
+    return run_fail_first(a, repo, prof, checks, names, requested[0] if requested else None, tests, budget)
+
+
+def _scope_paths(repo, scope):
+    """Files the scope covers plus the scope tokens (for the tier floor)."""
+    if not scope:
+        return []
+    p = subprocess.run(["git", "ls-files", "-z", "-c", "-o", "--exclude-standard", "--", *scope], cwd=repo,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    files = set(x for x in p.stdout.decode("utf-8", "replace").split("\0") if x)
+    files.update(s.rstrip("/") for s in scope)
+    return sorted(files)
+
+
+def _sigterm(signum, frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _sigterm)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        sys.exit(130)

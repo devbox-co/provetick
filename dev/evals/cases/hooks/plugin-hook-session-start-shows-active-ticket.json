@@ -1,0 +1,27 @@
+{
+  "id": "plugin-hook-session-start-shows-active-ticket",
+  "kind": "hook",
+  "description": "The banner names the active ticket from ticket-state.",
+  "hook": "{PLUGIN}/hooks/session-start.py",
+  "event": "SessionStart",
+  "input": {
+    "hook_event_name": "SessionStart",
+    "cwd": "{ROOT}",
+    "source": "resume"
+  },
+  "env": {
+    "HARNESS_TICKET_STATE": "{ROOT}/fixtures/ticket-state-stub.py"
+  },
+  "fixture": {
+    "files": {
+      "fixtures/ticket-state-stub.py": "import json, os, sys\ncfg = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), \"tickets.json\")))\na = sys.argv[1:]\nif a[:1] == [\"list\"]:\n    print(json.dumps(cfg.get(\"tickets\", [])))\n    sys.exit(0)\nif a[:1] == [\"done-check\"]:\n    r = cfg.get(\"checks\", {}).get(a[1], {\"rc\": 0})\n    sys.stdout.write(r.get(\"out\", \"\"))\n    sys.exit(r[\"rc\"])\nif a[:1] == [\"summary\"]:\n    print(\"\\n\".join(cfg.get(\"summary\", [])))\n    sys.exit(0)\nsys.exit(2)\n",
+      "fixtures/tickets.json": "{\"tickets\": [{\"id\": \"T-42\", \"status\": \"active\", \"phase\": \"implement\", \"risk\": \"low\", \"title\": \"Fixture\", \"next_action\": \"write the test\", \"verify_result\": \"none\"}], \"summary\": [\"T-42 active/implement - next: write the test\"]}"
+    }
+  },
+  "expect": {
+    "decision": "none",
+    "output_contains": [
+      "T-42"
+    ]
+  }
+}

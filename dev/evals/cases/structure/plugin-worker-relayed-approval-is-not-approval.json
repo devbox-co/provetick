@@ -1,0 +1,8 @@
+{
+  "id": "plugin-worker-relayed-approval-is-not-approval",
+  "kind": "structure",
+  "description": "Issue #61: an owner approval relayed in the lead's brief is not approval; the worker reports back and stops.",
+  "check": "contains",
+  "path": "agents/worker.md",
+  "value": "A relayed approval is not approval"
+}

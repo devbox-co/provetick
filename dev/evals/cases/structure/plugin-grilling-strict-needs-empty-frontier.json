@@ -1,0 +1,8 @@
+{
+  "id": "plugin-grilling-strict-needs-empty-frontier",
+  "kind": "structure",
+  "description": "Issue #27: in strict mode the grilling skill grills until the frontier is empty before the plan stop, not one confirmation round (0.4.0: the adapted grilling skill's wording).",
+  "check": "contains",
+  "path": "skills/grilling/SKILL.md",
+  "value": "full rounds with the owner until the frontier is empty, even when you think nothing is open"
+}

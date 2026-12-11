@@ -1,0 +1,18 @@
+{
+  "id": "plugin-hook-guard-bash-ask-dropdb",
+  "kind": "hook",
+  "description": "dropdb is DROP DATABASE: the destructive-SQL rule asks (local host).",
+  "hook": "{PLUGIN}/hooks/guard-bash.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "dropdb app"
+    }
+  },
+  "expect": {
+    "decision": "ask"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "id": "plugin-hook-guard-files-ask-self-protect-home-settings",
+  "kind": "hook",
+  "description": "Writing ~/.claude/settings.json (Claude Code's own settings, outside the project) asks the user first.",
+  "hook": "{PLUGIN}/hooks/guard-files.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Write",
+    "tool_input": {
+      "file_path": "~/.claude/settings.json",
+      "content": "{}\n"
+    }
+  },
+  "env": {
+    "HOME": "{ROOT}/home"
+  },
+  "expect": {
+    "decision": "ask"
+  }
+}

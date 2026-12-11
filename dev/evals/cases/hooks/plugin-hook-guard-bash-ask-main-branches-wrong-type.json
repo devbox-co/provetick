@@ -1,0 +1,23 @@
+{
+  "id": "plugin-hook-guard-bash-ask-main-branches-wrong-type",
+  "kind": "hook",
+  "description": "A profile whose mainBranches is a string (not a list) falls back to the default and the guards fail closed: a push to main still asks.",
+  "hook": "{PLUGIN}/hooks/guard-bash.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "git push origin main"
+    }
+  },
+  "fixture": {
+    "files": {
+      ".claude/harness-profile.json": "{\n  \"mainBranches\": \"main\"\n}\n"
+    }
+  },
+  "expect": {
+    "decision": "ask"
+  }
+}

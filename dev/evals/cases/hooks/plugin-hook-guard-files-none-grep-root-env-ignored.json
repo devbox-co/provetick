@@ -1,0 +1,23 @@
+{
+  "id": "plugin-hook-guard-files-none-grep-root-env-ignored",
+  "kind": "hook",
+  "description": "A read-protected `.env*` entry: a Grep of the project root is free while the env file is gitignored (Grep honours .gitignore).",
+  "hook": "{PLUGIN}/hooks/guard-files.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Grep",
+    "tool_input": {
+      "pattern": "TODO"
+    }
+  },
+  "fixture": {
+    "files": {
+      ".claude/harness-profile.json": "{\n  \"guards\": {\n    \"protectedPaths\": [\n      {\n        \"id\": \"env-files\",\n        \"glob\": \".env*\",\n        \"decision\": \"deny\",\n        \"read\": true,\n        \"reason\": \"env files hold secrets.\"\n      }\n    ]\n  }\n}\n"
+    }
+  },
+  "expect": {
+    "decision": "none"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "viewMode": "focus",
+  "extraKnownMarketplaces": {
+    "provetick-marketplace": {
+      "source": {"source": "github", "repo": "devbox-co/provetick"},
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": {"harness@provetick-marketplace": true}
+}

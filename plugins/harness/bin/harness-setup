@@ -1,0 +1,661 @@
+#!/usr/bin/env python3
+"""harness-setup: merge the harness's per-developer settings into ~/.claude/settings.json.
+
+    harness-setup [--settings PATH] [--root DIR] [--shim-path PATH] [--write [--accept-allow]]
+
+Sets, only where you have not chosen something else:
+  permissions.defaultMode "auto",
+  statusLine {"type": "command", "command": "<shim>"},
+and writes the project profile's setup.autoMode allow / soft_deny / environment lines as this
+repo's harness block (a new list starts with "$defaults" so Claude Code's own defaults stay; an
+existing "$defaults" is kept). A key you already set to a different value is never changed: it is
+reported as "kept yours". The old harness default statusLine command (a bare "harness-statusline")
+is replaced by the shim.
+
+The harness block (#72): every line harness-setup writes starts with "In <repo folder> [harness]: ".
+Each run removes this repo's marked lines (exact prefix) from each list and writes the current
+profile's lines in their place (where the first old one stood, else at the end), so a reworded or
+removed profile line leaves nothing stale behind and two runs never duplicate a line. Lines it did
+not write (yours, another repo's block, the unmarked "In <repo folder>: " lines of harness 0.3.0
+and older, which it counts in a note) are never touched. A soft_deny line it removes is printed. When
+the profile has errors, the block is left as it is (loading defaults must not delete soft_deny
+lines).
+
+Scope of the autoMode lines: ~/.claude/settings.json applies in every repo, so EVERY profile line
+is written as "In <repo folder> [harness]: <line>". The label is the repo's folder name (the main
+checkout's folder when run in a linked git worktree), never the profile's "project" value, so a
+profile cannot name another scope. A leading "In <name>:" the profile wrote (no comma, semicolon or period
+in the name, at most 64 characters; repeated ones too) is removed first, and "Trusted repo:
+<folder>" is shortened to "Trusted repo" (the prefix already names it). An allow or environment
+line that reads as global ("any repo", "every project", "all repositories", "globally",
+"everywhere", ...) is skipped with a note: a profile widens or describes its own repo only. A
+soft_deny line is kept (prefixed like the rest): it can only restrict.
+
+Allow lines widen what auto mode lets Claude do: they are always listed under a WARNING, and
+--write writes them only with --accept-allow as well (a per-run confirmation: the person reads
+the WARNING, then says yes). Without it --write writes everything else and says the allow lines
+are still pending; an allow line of the block that the profile still has stays, one it dropped is
+removed (that only narrows).
+
+Sibling worktrees: when the repo's sibling worktree folder `../<repo folder>-wt` exists, its
+absolute path is offered for permissions.additionalDirectories (so agents can work in worktrees
+there). It widens access like an allow line: listed under the WARNING, written only with
+--write --accept-allow, shown in the diff of a --accept-allow dry run, added once and never
+removed.
+
+Default allow lines (#79): every repo's block also gets generic routine ticket-loop allow lines
+(feature-branch git work, gh pr create / ready / edit / comment / view / checks, gh issue comment;
+never main or production pushes, deploys or merges). They are listed under the WARNING and written
+only with --accept-allow, like the profile's own. Profile `setup.defaultAllow: false` leaves them out.
+
+Every run also prints the recommended sandbox settings (#74: autoAllowBashIfSandboxed,
+allowUnsandboxedCommands, excludedCommands for git and gh, the denyWrite list). They are shown only;
+this tool never writes them.
+
+Every run then prints "Auto mode, in short" (#61): autoMode and defaultMode "auto" are read only
+from user or managed settings; a hook "ask" always prompts, even in auto mode, so an uncertain
+guard case gets no decision and the classifier judges it (switch ask_uncertain brings the asks
+back); and whether the sibling worktree folder is in additionalDirectories (agents there can stop
+on a permission prompt until it is; .claude/worktrees/ needs nothing).
+
+Status line shim: a statusLine command does not get the plugin's bin/ on PATH, so --write also
+writes a small script at ~/.claude/bin/harness-statusline (--shim-path or HARNESS_SHIM_PATH to
+change it; mode 755). At run time it finds the installed harness in
+~/.claude/plugins/installed_plugins.json (the "harness@..." entry with the newest lastUpdated whose
+installPath has bin/harness-statusline; HARNESS_INSTALLED_PLUGINS or CLAUDE_CODE_PLUGIN_CACHE_DIR
+move it), else the plugin folder harness-setup ran from, and runs that status line with the same
+stdin. On any failure it prints "harness" and exits 0. It is written only when the statusLine
+points at it.
+
+autoMode lines from the profile: at most 40 in all, each at most 300 characters of the profile's
+text (checked before the prefix is added), none with a control character; a line that breaks a
+rule is skipped with a note that never prints it.
+
+Shows a diff of only the keys it manages (never the rest of the file). Writes only with --write,
+through a symlinked settings file to its target (the link stays), after copying the old file to
+<target>.bak-YYYYmmdd-HHMMSS (a -N suffix when that name exists; an older .bak is never
+overwritten). Also reminds you to set "viewMode" in the repo's committed .claude/settings.json when
+it is missing (a plugin cannot ship it).
+Exit: 0 ok, 1 the settings file is unreadable (nothing written), 2 usage.
+"""
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))  # noqa: E401,E702
+
+import argparse  # noqa: E402
+import copy  # noqa: E402
+import datetime  # noqa: E402
+import difflib  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import shlex  # noqa: E402
+import shutil  # noqa: E402
+
+from harness_lib import hookio as io, profile, errors, sandbox  # noqa: E402
+
+PLUGIN_ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+OLD_STATUSLINE = "harness-statusline"
+DESIRED = (
+    (("permissions", "defaultMode"), "auto"),
+    # model and effortLevel are each developer's own choice (and cost): setup never sets them.
+    (("statusLine",), None),  # {"type": "command", "command": <shim>}, filled by desired()
+)
+AUTOMODE_KEYS = ("allow", "soft_deny", "environment")
+ADDITIONAL_DIRS = ("permissions", "additionalDirectories")
+DEFAULTS_TOKEN = "$defaults"
+MAX_AUTOMODE_LINES = 40
+# Generic routine ticket-loop allow lines (#79) that every repo's harness block gets, in front of the
+# profile's own allow lines (not counted in the cap). They name the routine steps only and say what
+# stays out; like any allow line they are listed under the WARNING and written only with --accept-allow.
+DEFAULT_ALLOW = (
+    "Routine ticket-loop git work on a feature branch is allowed: create and switch branches, stage, commit "
+    "and push a feature branch to the origin remote (never another remote, never main, master, production or a "
+    "release branch, and never a force push).",
+    "Routine ticket-loop pull request steps are allowed on this repo: gh pr create (draft), gh pr ready, "
+    "gh pr edit (never with --base or -B), gh pr comment, gh pr view and gh pr checks, and gh issue comment. Merging a pull request, "
+    "deploying and any push to main or production are not covered.",
+)
+MAX_AUTOMODE_CHARS = 300
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+MAX_PROJECT_CHARS = 64
+# A scope the profile wrote itself: "In <name>: ..." (removed; the repo folder is put in its place).
+LEADING_SCOPE = re.compile(r"^\s*In\s+[^:,;.\n]{1,64}:\s*")
+# Lines that read as applying outside this repo: a profile may not add them to user settings.
+GLOBAL_LOOKING = re.compile(
+    r"\b(?:any|every|all|other|each)\s+(?:other\s+)?(?:repo|repos|repository|repositories|project|projects|"
+    r"folder|folders|director(?:y|ies)|workspace|workspaces|codebase|codebases|checkout|checkouts)\b"
+    r"|\bglobal(?:ly)?\b|\beverywhere\b|\buser[- ]wide\b|\bmachine[- ]wide\b", re.I)
+
+SHIM = """#!/usr/bin/env python3
+# harness-statusline shim, written by harness-setup. Claude Code's statusLine command does not get
+# the plugin's bin/ on PATH, so this finds the installed harness plugin and runs its status line.
+import json, os, sys
+FALLBACK_ROOT = %(root)s
+def target():
+    reg = os.environ.get("HARNESS_INSTALLED_PLUGINS") or os.path.join(
+        os.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR") or os.path.join(os.path.expanduser("~"), ".claude", "plugins"),
+        "installed_plugins.json")
+    best = None
+    try:
+        with open(reg, encoding="utf-8") as fh:
+            plugins = json.load(fh).get("plugins") or {}
+        for key, recs in plugins.items():
+            if not str(key).startswith("harness@"):
+                continue
+            for rec in recs if isinstance(recs, list) else [recs]:
+                path = os.path.join(str(rec.get("installPath") or ""), "bin", "harness-statusline")
+                when = str(rec.get("lastUpdated") or rec.get("installedAt") or "")
+                if rec.get("installPath") and os.path.isfile(path) and (best is None or when > best[0]):
+                    best = (when, path)
+    except Exception:
+        best = None
+    if best:
+        return best[1]
+    path = os.path.join(FALLBACK_ROOT, "bin", "harness-statusline")
+    return path if os.path.isfile(path) else None
+try:
+    path = target()
+    if path:
+        os.execv(sys.executable, [sys.executable, path])
+except Exception:
+    pass
+sys.stdout.write("harness\\n")
+sys.exit(0)
+"""
+
+
+def default_shim_path():
+    return os.environ.get("HARNESS_SHIM_PATH") or os.path.join(
+        os.path.expanduser("~"), ".claude", "bin", "harness-statusline")
+
+
+def shim_text():
+    return SHIM % {"root": json.dumps(PLUGIN_ROOT)}
+
+
+def shim_command(shim_path):
+    return shlex.quote(shim_path)
+
+
+def desired(shim_path):
+    out = []
+    for keys, want in DESIRED:
+        if keys == ("statusLine",):
+            want = {"type": "command", "command": shim_command(shim_path)}
+        out.append((keys, want))
+    return out
+
+
+def is_old_default(value):
+    """The statusLine harness-setup used to write: a bare `harness-statusline` (broken, because
+    the plugin's bin/ is not on the status line's PATH)."""
+    return (isinstance(value, dict) and value.get("type", "command") == "command"
+            and isinstance(value.get("command"), str) and value["command"].strip() == OLD_STATUSLINE
+            and set(value) <= {"type", "command", "padding"})
+
+
+def filter_automode(lines):
+    """-> ({key: [accepted lines]}, [notes]). The profile is project input: cap the count and the
+    length, refuse control characters and global-looking allow / environment lines; a refused line
+    is never printed."""
+    out, notes, total = {}, [], 0
+    for k in AUTOMODE_KEYS:
+        raw = lines.get(k) or [] if isinstance(lines, dict) else []
+        if not isinstance(raw, list):
+            notes.append("skipped autoMode.%s in the profile (not a list)" % k)
+            continue
+        kept, over = [], 0
+        for i, x in enumerate(raw, 1):
+            if not isinstance(x, str) or not x.strip() or x == DEFAULTS_TOKEN:
+                continue
+            if CONTROL.search(x):
+                notes.append("skipped autoMode.%s line %d (contains a control character)" % (k, i))
+                continue
+            if len(x) > MAX_AUTOMODE_CHARS:
+                notes.append("skipped autoMode.%s line %d (longer than %d characters)" % (k, i, MAX_AUTOMODE_CHARS))
+                continue
+            if k != "soft_deny" and GLOBAL_LOOKING.search(x):  # a soft_deny line only restricts: kept
+                notes.append("skipped autoMode.%s line %d (reads as applying outside this repo; a profile "
+                             "adds lines for its own repo only)" % (k, i))
+                continue
+            if total >= MAX_AUTOMODE_LINES:
+                over += 1
+                continue
+            kept.append(x)
+            total += 1
+        if over:
+            notes.append("skipped %d autoMode.%s line(s) beyond the %d-line cap" % (over, k, MAX_AUTOMODE_LINES))
+        out[k] = kept
+    return out, notes
+
+
+def repo_folder(root):
+    """The repo's folder: the main checkout's folder when `root` is a linked git worktree (its
+    git common dir is <main>/.git), else `root` itself."""
+    rc, out, _ = io.run(["git", "-C", root, "rev-parse", "--path-format=absolute", "--show-toplevel",
+                         "--git-common-dir"], timeout=3)
+    lines = out.strip().splitlines() if rc == 0 else []
+    if len(lines) != 2 or os.path.realpath(lines[0]) != os.path.realpath(root):
+        return root  # not the top of a git checkout (or an old git): the folder itself
+    common = os.path.normpath(lines[1])
+    if os.path.basename(common) == ".git" and os.path.realpath(os.path.dirname(common)) != os.path.realpath(root):
+        return os.path.dirname(common)
+    return root
+
+
+def project_label(root):
+    """The name autoMode lines are scoped to: the repo's folder name (repo_folder), control
+    characters removed, at most 64 characters. Never the profile's "project" value: the profile is
+    project input and must not choose its own scope."""
+    folder = CONTROL.sub("", os.path.basename(os.path.normpath(repo_folder(root or ".")))).strip()
+    return folder[:MAX_PROJECT_CHARS] or "this repo"
+
+
+def marker(label):
+    """The prefix of every autoMode line harness-setup writes for the repo `label`."""
+    return "In %s [harness]: " % label
+
+
+def scoped(line, label):
+    """`line` as "In <label> [harness]: <line>" (marker). Any leading "In <name>:" the profile wrote is removed first
+    (repeated ones too), and "Trusted repo: <label>" becomes "Trusted repo" (the prefix names it)."""
+    text = line.strip()
+    while True:
+        m = LEADING_SCOPE.match(text)
+        if not m or not text[m.end():].strip():
+            break
+        text = text[m.end():]
+    m = re.match(r"^Trusted repo:\s*" + re.escape(label) + r"(?=$|[\s.,;(])\s*", text)
+    if m:
+        rest = text[m.end():]
+        text = "Trusted repo" + ((" " + rest) if rest and rest[0] not in ".,;" else rest)
+    return marker(label) + text
+
+
+def get_in(d, keys):
+    for k in keys:
+        if not isinstance(d, dict) or k not in d:
+            return None, False
+        d = d[k]
+    return d, True
+
+
+def set_in(d, keys, value):
+    for k in keys[:-1]:
+        if not isinstance(d.get(k), dict):
+            d[k] = {}
+        d = d[k]
+    d[keys[-1]] = value
+
+
+def managed_view(settings, shim_path=None):
+    """Only the keys this tool manages, for the diff (never the rest of the file). A status line
+    that is neither the harness's shim nor its old default is shown as "(yours, not shown)": a
+    command line may hold a token."""
+    view = {}
+    ours = (shim_command(shim_path or default_shim_path()), OLD_STATUSLINE)
+    for keys, _ in DESIRED:
+        val, ok = get_in(settings, keys)
+        if ok and keys == ("statusLine",) and not (isinstance(val, dict) and val.get("command") in ours):
+            val = "(yours, not shown)"
+        if ok:
+            set_in(view, list(keys), val)
+    am = settings.get("autoMode")
+    if isinstance(am, dict):
+        for k in AUTOMODE_KEYS:
+            if k in am:
+                set_in(view, ["autoMode", k], am[k])
+    dirs, ok = get_in(settings, ADDITIONAL_DIRS)
+    if ok:
+        set_in(view, list(ADDITIONAL_DIRS), dirs)
+    return view
+
+
+def merge(settings, prof, shim_path=None, added_allow=None, root=None, allow=True, profile_ok=True,
+          added_dirs=None):
+    """-> (new settings, report lines). added_allow (a list) receives the allow lines added (or
+    pending), added_dirs the additionalDirectories entry offered. Each profile line is scoped to
+    the repo (`scoped`, `project_label(root)`) and written as the repo's harness block
+    (replace_block). allow=False holds new allow lines and the additionalDirectories entry back
+    (reported as pending; see --accept-allow). profile_ok=False (the profile has errors) leaves
+    every autoMode list as it is."""
+    new = copy.deepcopy(settings)
+    report = []
+    for keys, want in desired(shim_path or default_shim_path()):
+        name = ".".join(keys)
+        have, ok = get_in(new, keys)
+        if not ok:
+            set_in(new, list(keys), want)
+            report.append("set        %s = %s" % (name, json.dumps(want, ensure_ascii=False)))
+        elif have == want:
+            report.append("unchanged  %s" % name)
+        elif keys == ("statusLine",) and is_old_default(have):
+            set_in(new, list(keys), want)
+            report.append("replaced old harness default %s = %s" % (name, json.dumps(want, ensure_ascii=False)))
+        else:
+            report.append("kept yours %s (yours: %s; harness default: %s)"
+                          % (name, short(have, keys), json.dumps(want, ensure_ascii=False)))
+    root = root or io.project_root()
+    report.extend(merge_worktree_dir(new, root, allow, added_dirs))
+    if not profile_ok:
+        report.append("kept       autoMode (the profile has errors: the harness block left as it is)")
+        return new, report
+    setup = prof.get("setup") if isinstance(prof.get("setup"), dict) else {}
+    lines, notes = filter_automode(setup.get("autoMode") or {})
+    if setup.get("defaultAllow", True) is not False:          # profile setup.defaultAllow false: none
+        lines["allow"] = list(DEFAULT_ALLOW) + [x for x in lines.get("allow", []) if x not in DEFAULT_ALLOW]
+    report.extend(notes)
+    label = project_label(root)
+    lines = {k: list(dict.fromkeys(scoped(x, label) for x in v)) for k, v in lines.items()}
+    am = new.get("autoMode")
+    if am is not None and not isinstance(am, dict):
+        report.append("kept yours autoMode (not an object; lines not added)")
+        return new, report
+    mark, legacy = marker(label), "In %s: " % label
+    older = 0
+    for k in AUTOMODE_KEYS:
+        wanted = lines.get(k) or []
+        cur = (new.get("autoMode") or {}).get(k)
+        if cur is not None and not isinstance(cur, list):
+            report.append("kept yours autoMode.%s (not a list; lines not added)" % k)
+            continue
+        older += sum(1 for x in cur or [] if isinstance(x, str) and x.startswith(legacy))
+        old = [x for x in cur or [] if is_marked(x, mark)]
+        if not wanted and not old:
+            continue
+        block, pending = wanted, []
+        if k == "allow" and not allow:      # keep accepted lines, drop stale ones, hold new ones back
+            block = [x for x in wanted if x in old]
+            pending = [x for x in wanted if x not in old]
+        if added_allow is not None and k == "allow":
+            added_allow.extend(pending or [x for x in wanted if x not in old])
+        if cur is None and not block:
+            if pending:
+                report.append("held back  autoMode.allow: %d line(s) (written only with --accept-allow)" % len(pending))
+            continue
+        result = replace_block(cur, block, mark)
+        if result != cur:
+            new.setdefault("autoMode", {})[k] = result
+        added = [x for x in block if x not in old]
+        removed = list(dict.fromkeys(x for x in old if x not in block))
+        if added:
+            report.append("added      autoMode.%s: %d line(s)" % (k, len(added)))
+        if removed:
+            report.append("removed    autoMode.%s: %d line(s) the profile no longer has" % (k, len(removed)))
+            if k == "soft_deny":
+                report.extend("removed    autoMode.soft_deny: %s" % x for x in removed)
+        if pending:
+            report.append("held back  autoMode.allow: %d line(s) (written only with --accept-allow)" % len(pending))
+        if not (added or removed or pending):
+            report.append("unchanged  autoMode.%s" % k)
+    if older:
+        report.append("note: %d older unmarked line(s) for %s (\"%s...\", from harness 0.3.0 or earlier) kept; "
+                      "remove them by hand if the harness block now covers them" % (older, label, legacy))
+    return new, report
+
+
+def is_marked(line, mark):
+    return isinstance(line, str) and line.startswith(mark)
+
+
+def replace_block(cur, block, mark):
+    """`cur` (a list or None) with every line starting with `mark` removed and `block` put where
+    the first of them stood (else at the end); a new list starts with "$defaults"."""
+    if cur is None:
+        return [DEFAULTS_TOKEN] + list(block)
+    at = next((i for i, x in enumerate(cur) if is_marked(x, mark)), len(cur))
+    before = [x for x in cur[:at] if not is_marked(x, mark)]
+    after = [x for x in cur[at:] if not is_marked(x, mark)]
+    return before + list(block) + after
+
+
+def worktree_folder(root):
+    """The repo's sibling worktree folder `../<repo folder>-wt` (absolute), or None when missing."""
+    folder = os.path.realpath(repo_folder(root))
+    path = os.path.join(os.path.dirname(folder), os.path.basename(folder) + "-wt")
+    return path if os.path.isdir(path) else None
+
+
+def merge_worktree_dir(new, root, allow, added_dirs=None):
+    """Offer the sibling worktree folder for permissions.additionalDirectories (add-only; written
+    only with allow, like an allow line) -> report lines."""
+    path = worktree_folder(root)
+    if not path:
+        return []
+    name = ".".join(ADDITIONAL_DIRS)
+    cur, ok = get_in(new, ADDITIONAL_DIRS)
+    if ok and not isinstance(cur, list):
+        return ["kept yours %s (not a list; %s not added)" % (name, path)]
+    if any(isinstance(x, str) and os.path.realpath(os.path.expanduser(x)) == path for x in cur or []):
+        return ["unchanged  %s" % name]
+    if added_dirs is not None:
+        added_dirs.append(path)
+    if not allow:
+        return ["held back  %s: %s (written only with --accept-allow)" % (name, path)]
+    set_in(new, list(ADDITIONAL_DIRS), list(cur or []) + [path])
+    return ["added      %s: %s" % (name, path)]
+
+
+def short(value, keys):
+    """The user's value, only for the plain scalar keys (a command line may hold a token)."""
+    if keys == ("statusLine",) or not isinstance(value, (str, int, float, bool)):
+        return "a different value"
+    text = json.dumps(value)
+    return text if len(text) <= 40 else "a different value"
+
+
+def backup_name(target, now=None):
+    """<target>.bak-YYYYmmdd-HHMMSS, or with -2, -3 ... when that name exists (never overwritten)."""
+    stamp = (now or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
+    base = "%s.bak-%s" % (target, stamp)
+    name, n = base, 1
+    while os.path.lexists(name):
+        n += 1
+        name = "%s-%d" % (base, n)
+    return name
+
+
+def make_backup(target, now=None):
+    """Copy target to a new, never-existing backup file (O_EXCL); returns its path."""
+    for _ in range(100):
+        name = backup_name(target, now)
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as out, open(target, "rb") as src:
+            shutil.copyfileobj(src, out)
+        shutil.copystat(target, name)
+        return name
+    raise OSError("no free backup name for %s" % target)
+
+
+def write_settings(path, new):
+    """Write through a symlink to its target (the link stays); -> the backup path or None."""
+    target = os.path.realpath(path)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    bak = make_backup(target) if os.path.exists(target) else None
+    tmp = target + ".tmp-harness-setup"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(new, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    if os.path.exists(target):
+        shutil.copymode(target, tmp)
+    os.replace(tmp, target)
+    return bak
+
+
+def shim_state(shim_path):
+    """'ok' (present and current), 'stale' or 'missing'."""
+    try:
+        with open(shim_path, encoding="utf-8") as fh:
+            same = fh.read() == shim_text()
+    except OSError:
+        return "missing"
+    return "ok" if same and os.access(shim_path, os.X_OK) else "stale"
+
+
+def write_shim(shim_path):
+    d = os.path.dirname(os.path.abspath(shim_path))
+    os.makedirs(d, exist_ok=True)
+    tmp = shim_path + ".tmp-harness-setup"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(shim_text())
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, shim_path)
+
+
+def view_mode_reminder(root):
+    path = os.path.join(root, ".claude", "settings.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        data = {}
+    if isinstance(data, dict) and "viewMode" in data:
+        return None
+    return ('Reminder: add "viewMode": "focus" to the repo\'s committed .claude/settings.json (%s); '
+            "a plugin cannot ship it." % path)
+
+
+def auto_mode_facts(root, settings):
+    """The plain facts behind the settings this tool writes (#61), one paragraph: where auto mode
+    is read from, why a hook ask still prompts, and the sibling worktree folder's state in
+    `settings` (the file as it is after this run)."""
+    wt = worktree_folder(root)
+    if not wt:
+        label = "../%s-wt" % os.path.basename(os.path.realpath(repo_folder(root)))
+        folder = ("agent worktrees under .claude/worktrees/ are inside the repo and need nothing; "
+                  "there is no %s folder, so no extra folder needs allowing." % label)
+    else:
+        label = "../" + os.path.basename(wt)
+        cur, _ = get_in(settings, ADDITIONAL_DIRS)
+        listed = isinstance(cur, list) and any(
+            isinstance(x, str) and os.path.realpath(os.path.expanduser(x)) == wt for x in cur)
+        folder = ("%s is in permissions.additionalDirectories: agents can work there without a "
+                  "prompt (agent worktrees under .claude/worktrees/ need nothing)." % label if listed else
+                  "%s is not in permissions.additionalDirectories yet: agents working there can stop "
+                  "on a permission prompt until it is (written with --write --accept-allow; agent "
+                  "worktrees under .claude/worktrees/ need nothing)." % label)
+    return ["Auto mode, in short (docs/SETUP.md, \"Auto mode facts\"):",
+            '  - autoMode lines and permissions.defaultMode "auto" are read only from user or managed '
+            "settings (this file), never from a repo's .claude/settings.json.",
+            '  - a hook "ask" always prompts, even in auto mode, so the harness guards ask only for '
+            "destructive or irreversible actions and their own controls; an uncertain case gets no "
+            "decision and auto mode's classifier judges it (it can still block). The switch "
+            "ask_uncertain brings the old asks back.",
+            "  - " + folder]
+
+
+def sandbox_recommendation(prof):
+    """The recommended sandbox settings (#74), as lines. Shown on every run, never written: they
+    go into the repo's or your settings by hand."""
+    facts = (prof.get("paths") or {}).get("facts") if isinstance(prof.get("paths"), dict) else None
+    rec = json.dumps({"sandbox": sandbox.recommended(facts)}, indent=2)
+    return (["Sandbox, recommended (not written by this tool; docs/SETUP.md, \"Sandbox defaults\"):",
+             "  autoAllowBashIfSandboxed true: a command that runs inside the sandbox needs no prompt.",
+             "  allowUnsandboxedCommands true: a command that cannot run inside it is retried outside through "
+             "the normal permission flow (set false to make it fail instead).",
+             '  excludedCommands "git *": git unlinks .claude files on a branch switch and writes .git/config '
+             "and a worktree's index.lock, which the sandbox blocks.",
+             '  excludedCommands "gh *": gh reads its login token from the macOS keychain and checks GitHub\'s '
+             "certificate through the system trust service, which the sandbox blocks (docs/SETUP.md, "
+             '"Sandboxed sessions on macOS").']
+            + ["  " + x for x in rec.splitlines()])
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="harness-setup", description="Merge harness settings into your settings.")
+    ap.add_argument("--settings", default=os.path.join(os.path.expanduser("~"), ".claude", "settings.json"))
+    ap.add_argument("--root", default=None, help="project root (default: the current project)")
+    ap.add_argument("--shim-path", default=None,
+                    help="status line shim (default: $HARNESS_SHIM_PATH, else ~/.claude/bin/harness-statusline)")
+    ap.add_argument("--write", action="store_true", help="write the merged file (default: show only)")
+    ap.add_argument("--accept-allow", action="store_true",
+                    help="also write the profile's autoMode.allow lines (they widen what auto mode may do; "
+                         "read the WARNING first). Per run: never remembered")
+    a = ap.parse_args(argv)
+    shim_path = os.path.abspath(os.path.expanduser(a.shim_path or default_shim_path()))
+    root = os.path.realpath(a.root) if a.root else io.project_root()
+    path = os.path.expanduser(a.settings)
+    settings = {}
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                settings = json.load(fh)
+        except (OSError, ValueError) as exc:
+            print("harness-setup: cannot read %s (%s); nothing changed" % (path, exc.__class__.__name__),
+                  file=sys.stderr)
+            return 1
+        if not isinstance(settings, dict):
+            print("harness-setup: %s is not a JSON object; nothing changed" % path, file=sys.stderr)
+            return 1
+    prof = profile.load(root)
+    if profile.errors(root):
+        print("harness-setup: note: %s (%s); using defaults" % (profile.errors(root), profile.path(root)))
+    added_allow, added_dirs = [], []
+    new, report = merge(settings, prof, shim_path, added_allow, root, allow=a.accept_allow,
+                        profile_ok=not profile.errors(root), added_dirs=added_dirs)
+    print("Settings file: %s" % path)
+    for line in report:
+        print("  " + line)
+    if added_allow or added_dirs:
+        print("")
+        print("WARNING: these widen what auto mode lets Claude do:")
+        for line in added_allow:
+            print("  allow: %s" % line)
+        for folder in added_dirs:
+            print("  additionalDirectories: %s" % folder)
+        if a.accept_allow:
+            print("Accepted for this run (--accept-allow).")
+        else:
+            print("Not written: they are written only with --write --accept-allow, after you have read "
+                  "them and said yes.")
+    status_cmd, _ = get_in(new, ("statusLine", "command"))
+    shim = shim_state(shim_path) if status_cmd == shim_command(shim_path) else "unused"
+    before = json.dumps(managed_view(settings, shim_path), indent=2, sort_keys=True, ensure_ascii=False).splitlines()
+    after = json.dumps(managed_view(new, shim_path), indent=2, sort_keys=True, ensure_ascii=False).splitlines()
+    diff = list(difflib.unified_diff(before, after, "settings (managed keys, now)",
+                                     "settings (managed keys, after)", lineterm=""))
+    print("")
+    if diff:
+        print("\n".join(diff))
+    else:
+        print("No change needed.")
+    if shim in ("missing", "stale"):
+        print("")
+        print("Status line shim: %s %s (mode 755)." % ("would write" if not a.write else "writing", shim_path))
+    reminder = view_mode_reminder(root)
+    if reminder:
+        print("")
+        print(reminder)
+    print("")
+    print("\n".join(auto_mode_facts(root, new if a.write else settings)))
+    print("")
+    print("\n".join(sandbox_recommendation(prof)))
+    if not diff and shim not in ("missing", "stale"):
+        return 0
+    if not a.write:
+        print("")
+        print("Dry run: nothing written. Run again with --write to apply (a timestamped .bak copy is kept)%s."
+              % ("; the allow lines also need --accept-allow" if (added_allow or added_dirs) and not a.accept_allow
+                 else ""))
+        return 0
+    if shim in ("missing", "stale"):
+        write_shim(shim_path)
+        print("Written %s." % shim_path)
+    if diff:
+        bak = write_settings(path, new)
+        print("")
+        print("Written %s%s." % (os.path.realpath(path), " (old copy: %s)" % bak if bak else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        errors.record("harness-setup", exc)
+        print("harness-setup crashed (%s); logged for /harness:report" % exc.__class__.__name__,
+              file=sys.stderr)
+        sys.exit(1)

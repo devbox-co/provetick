@@ -1,0 +1,27 @@
+{
+  "id": "plugin-hook-completion-gate-block-done-pending-failing",
+  "kind": "hook",
+  "description": "A done-pending ticket whose done-check fails blocks the stop.",
+  "hook": "{PLUGIN}/hooks/completion-gate.py",
+  "event": "Stop",
+  "input": {
+    "hook_event_name": "Stop",
+    "cwd": "{ROOT}",
+    "stop_hook_active": false,
+    "transcript_path": "{ROOT}/fixtures/none.jsonl",
+    "last_assistant_message": "Wrapping up."
+  },
+  "env": {
+    "HARNESS_TICKET_STATE": "{ROOT}/fixtures/ticket-state-stub.py"
+  },
+  "fixture": {
+    "files": {
+      "fixtures/ticket-state-stub.py": "import json, os, sys\ncfg = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), \"tickets.json\")))\na = sys.argv[1:]\nif a[:1] == [\"list\"]:\n    print(json.dumps(cfg.get(\"tickets\", [])))\n    sys.exit(0)\nif a[:1] == [\"done-check\"]:\n    r = cfg.get(\"checks\", {}).get(a[1], {\"rc\": 0})\n    sys.stdout.write(r.get(\"out\", \"\"))\n    sys.exit(r[\"rc\"])\nif a[:1] == [\"summary\"]:\n    print(\"\\n\".join(cfg.get(\"summary\", [])))\n    sys.exit(0)\nsys.exit(2)\n",
+      "fixtures/tickets.json": "{\"tickets\": [{\"id\": \"T-7\", \"status\": \"done-pending\", \"phase\": \"verify\"}], \"checks\": {\"T-7\": {\"rc\": 1, \"out\": \"- no verify record for tier app\\n\"}}}"
+    }
+  },
+  "expect": {
+    "decision": "block",
+    "reason_contains": "no verify record for tier app"
+  }
+}

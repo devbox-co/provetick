@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""docs-lint: the docs ("brain") tools in one command.
+
+    docs-lint ids [--root DIR] new lesson|decision|changelog <slug> | list | index [--check] | check
+    docs-lint brain [--root DIR] [--check NAME]... [--json] [--update-baseline]   structural checks
+    docs-lint docs [--root DIR] [--paths a.md ...] [--summary]                    links and #anchors
+    docs-lint location [--since REF] [--include-untracked] [--all]                new .md locations
+    docs-lint instructions [--root DIR] [--only RULE]                             CLAUDE.md lint
+
+Each subcommand takes the arguments the old tool took (`brain-ids` = `ids`, `brain-lint` =
+`brain`, `docs-check` = `docs`, `md-location-check` = `location`, `instructions-check` =
+`instructions`) and keeps its exit codes: 0 ok, 1 findings, 2 usage or crash. The code is in
+lib/harness_lib/docslint/. The five old commands remain for one release as shims.
+"""
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))  # noqa: E401,E702
+
+import importlib  # noqa: E402
+
+from harness_lib import errors  # noqa: E402
+
+SUBCOMMANDS = {"ids": "ids", "brain": "lint", "docs": "links", "location": "location",
+               "instructions": "instructions"}
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    sub = argv[0]
+    if sub not in SUBCOMMANDS:
+        print("docs-lint: unknown subcommand %r (use: %s)" % (sub, ", ".join(SUBCOMMANDS)), file=sys.stderr)
+        return 2
+    mod = importlib.import_module("harness_lib.docslint." + SUBCOMMANDS[sub])
+    try:
+        return mod.main(argv[1:])
+    except SystemExit:
+        raise
+    except Exception as exc:
+        errors.record("docs-lint", exc)
+        print("docs-lint %s crashed (%s); logged for the harness maintainers" % (sub, exc.__class__.__name__),
+              file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

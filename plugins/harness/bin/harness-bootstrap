@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""harness-bootstrap: do every first-time setup step that needs no human, and list the rest.
+
+    harness-bootstrap [--yes] [--root DIR]
+
+Dry run by default: only read-only checks run, and each step says what it WILL DO. With --yes
+the steps act. Every step is idempotent (a second --yes run reports ALREADY). Output is one
+checklist line per step:
+
+  DONE       this run did it
+  ALREADY    nothing to do
+  WILL DO    the dry run found work; run again with --yes
+  NEEDS YOU  a person has to do it (the line says how)
+  SKIPPED    not done, with the reason
+
+Steps:
+  a. GitHub login: `gh auth status`. Not logged in: NEEDS YOU (`gh auth login`, your own account,
+     browser approval) and the GitHub steps b, c and e stop.
+  b. Plugin repo access: `gh repo view <repo>` (repo = plugin.json "repository"). No access: the
+     pending invitations (`gh api user/repository_invitations`) are listed and ONLY the one whose
+     repository full_name is the plugin repo is accepted (`gh api -X PATCH
+     user/repository_invitations/<id>`); every other invitation is left alone. No invitation:
+     NEEDS YOU (a public repo needs no invite: check the repo name and your network; a
+     private fork's owner invites your GitHub login).
+  c. `gh auth setup-git`, so Claude Code's background auto-update can fetch the
+     marketplace (ALREADY when git's github.com credential helper is gh).
+  d. Repo update, in CLAUDE_PROJECT_DIR (or --root, or the git root of the current folder): `git
+     pull --ff-only` only when the working tree is clean (no `git status --porcelain` output,
+     untracked files included), HEAD is the profile's first mainBranches entry (["main", ...] when
+     the repo has no profile) and it tracks <remote>/<that branch>. The pull is `git fetch` then
+     `git merge --ff-only @{u}`, skipped when upstream now tracks a path you have as an ignored
+     local file (a fast-forward would overwrite it). Otherwise SKIPPED with the reason. It never
+     switches branches, stashes or touches uncommitted work.
+  e. Plugin freshness, when the `claude` CLI is on PATH and b ended in ALREADY or DONE: `claude
+     plugin marketplace update <marketplace>`, then `claude plugin update harness@<marketplace>
+     --scope project`. The marketplace is the <name> in the install path
+     .../plugins/cache/<name>/harness/<version>, else the "harness@<name>" key in
+     installed_plugins.json. If the CLI rewrote the repo's .claude/settings.json it is put back:
+     `git checkout -- .claude/settings.json` when it was clean before, else its old bytes; a file
+     the CLI created is left for you to review. Restart Claude Code to apply an update.
+  f. Settings: `harness-setup` dry run. Changes pending: NEEDS YOU (run `harness-setup --write`
+     in a terminal, version-proof form; in the terminal version of Claude Code also `! harness-setup
+     --write` at the prompt; plus `--accept-allow` only if you agree to the allow lines it shows).
+  g. Stats (optional): `harness-report status`. Consent no or stale: NEEDS YOU with the
+     version-proof consent command.
+
+When gh's output shows the macOS sandbox blocked it (keychain unreadable: "Module Directory
+Service" / "token in default is invalid"; certificate check: x509 OSStatus -26276), the step is
+NEEDS YOU with that plain reason and the fallback (gh outside the sandbox, `gh auth login
+--insecure-storage`, curl with `gh auth token`), never `gh auth login` advice.
+Never prints a token or gh/git/claude output (only exit codes and parsed fields). Never runs
+`harness-setup --write`, `harness-report consent` or `gh auth login`.
+Exit: 0 (also when something NEEDS YOU), 1 crashed, 2 usage.
+"""
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))  # noqa: E401,E702
+
+import argparse  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import shutil  # noqa: E402
+
+from harness_lib import hookio as io, profile, errors, sandbox, stats  # noqa: E402
+
+PLUGIN_ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+BIN = os.path.join(PLUGIN_ROOT, "bin")
+GH_TIMEOUT = 30
+GIT_TIMEOUT = 120
+CLAUDE_TIMEOUT = 180
+CONSENT_CMD = ('H=$(ls -d ~/.claude/plugins/cache/provetick-marketplace/harness/*/ | sort -V | tail -1); '
+               '"${H}bin/harness-report" consent --yes')
+SETUP_CMD = ('H=$(ls -d ~/.claude/plugins/cache/provetick-marketplace/harness/*/ | sort -V | tail -1); '
+             '"${H}bin/harness-setup" --write')
+TERMINAL = "run it in a terminal (VS Code: Ctrl+` opens one)"
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+DONE, ALREADY, WILL, NEEDS, SKIPPED = "DONE", "ALREADY", "WILL DO", "NEEDS YOU", "SKIPPED"
+
+
+class Checklist:
+    def __init__(self):
+        self.rows = []
+
+    def add(self, step, state, text):
+        self.rows.append((step, state, text))
+        return state
+
+    def state(self, step):
+        for s, state, _ in self.rows:
+            if s == step:
+                return state
+        return None
+
+    def render(self):
+        width = max(len(state) for _, state, _ in self.rows) if self.rows else 0
+        return "\n".join("  %s %-*s  %s" % (step, width, state, io.clean(text, 600))
+                         for step, state, text in self.rows)
+
+
+def git_env():
+    return dict(os.environ, GIT_TERMINAL_PROMPT="0")
+
+
+def gh(*args, timeout=GH_TIMEOUT):
+    return io.run(["gh"] + list(args), timeout=timeout, env=dict(os.environ, GH_PROMPT_DISABLED="1"))
+
+
+def gh_json(*args):
+    rc, out, err = gh(*args)
+    if rc != 0:
+        SANDBOX[0] = sandbox_kind(out, err) or SANDBOX[0]
+        return None
+    try:
+        return json.loads(out)
+    except ValueError:
+        return None
+
+
+SANDBOX = [None]   # sandbox.kind() of a gh failure the macOS sandbox caused
+
+
+def sandbox_kind(out, err):
+    """sandbox.kind(); "token ... is invalid" counts only when `gh auth token` fails too."""
+    return sandbox.kind(out, err, run=lambda argv: io.run(argv, timeout=10,
+                                                          env=dict(os.environ, GH_PROMPT_DISABLED="1")))
+
+
+def sandbox_needs(ck, step, out, err):
+    """NEEDS YOU with the plain sandbox line when gh's output shows the macOS sandbox blocked it
+    (keychain read or certificate check), instead of `gh auth login` advice. The state, else None."""
+    k = sandbox_kind(out, err) or SANDBOX[0]
+    if not k:
+        return None
+    return ck.add(step, NEEDS, sandbox.message(k))
+
+
+# ---------------------------------------------------------------------------------- a. login
+
+def step_login(ck):
+    if not shutil.which("gh"):
+        ck.add("a", NEEDS, "install the GitHub CLI (https://cli.github.com), then run `gh auth login` in "
+                           "your terminal (your own GitHub account; browser approval)")
+        return None
+    rc, out, err = gh("auth", "status", "--hostname", "github.com")
+    if rc != 0:
+        if not sandbox_needs(ck, "a", out, err):
+            ck.add("a", NEEDS, "run `gh auth login` in your terminal (your own GitHub account; browser approval)")
+        return None
+    user = gh_json("api", "user")
+    login = user.get("login") if isinstance(user, dict) else None
+    login = login if isinstance(login, str) and NAME_RE.match(login) else None
+    ck.add("a", ALREADY, "GitHub CLI logged in%s" % (" as %s" % login if login else ""))
+    return login or "(your GitHub login)"
+
+
+# ------------------------------------------------------------------------------ b. repo access
+
+def step_access(ck, login, repo, act):
+    if not repo:
+        return ck.add("b", SKIPPED, "plugin.json has no GitHub \"repository\"")
+    rc, out, err = gh("repo", "view", repo, "--json", "name")
+    if rc == 0:
+        return ck.add("b", ALREADY, "you can read %s" % repo)
+    if sandbox_needs(ck, "b", out, err):
+        return NEEDS
+    invites = gh_json("api", "user/repository_invitations?per_page=100")
+    if not isinstance(invites, list):
+        return (sandbox_needs(ck, "b", "", "")
+                or ck.add("b", SKIPPED, "could not list your GitHub invitations; retry later"))
+    match = None
+    for inv in invites:
+        if not isinstance(inv, dict):
+            continue
+        full = (inv.get("repository") or {}).get("full_name") if isinstance(inv.get("repository"), dict) else None
+        inv_id = inv.get("id")
+        if (isinstance(full, str) and full.lower() == repo.lower() and isinstance(inv_id, int)
+                and not isinstance(inv_id, bool)):
+            match = inv_id
+            break
+    if match is None:
+        return ck.add("b", NEEDS, "cannot read %s with GitHub login %s: check the repo name and your "
+                                  "network (a private fork's owner must invite you), then run this again" % (repo, login))
+    if not act:
+        return ck.add("b", WILL, "accept your pending invitation to %s (only that one)" % repo)
+    rc, out, err = gh("api", "-X", "PATCH", "user/repository_invitations/%d" % match)
+    if rc != 0:
+        if sandbox_needs(ck, "b", out, err):
+            return NEEDS
+        return ck.add("b", NEEDS, "accepting the invitation to %s failed; accept it on GitHub "
+                                  "(https://github.com/%s/invitations)" % (repo, repo))
+    return ck.add("b", DONE, "accepted your invitation to %s" % repo)
+
+
+# ---------------------------------------------------------------------------- c. setup-git
+
+def gh_is_git_helper():
+    rc, out, _ = io.run(["git", "config", "--global", "--get-all", "credential.https://github.com.helper"],
+                        timeout=5, env=git_env())
+    return rc == 0 and "gh auth git-credential" in out
+
+
+def step_setup_git(ck, act):
+    if gh_is_git_helper():
+        return ck.add("c", ALREADY, "git uses gh for github.com (auto-update can fetch the plugin)")
+    if not act:
+        return ck.add("c", WILL, "run `gh auth setup-git` so auto-update can fetch the plugin")
+    rc, out, err = gh("auth", "setup-git")
+    if rc != 0:
+        return (sandbox_needs(ck, "c", out, err)
+                or ck.add("c", NEEDS, "`gh auth setup-git` failed; run it in your terminal"))
+    return ck.add("c", DONE, "ran `gh auth setup-git`")
+
+
+# ------------------------------------------------------------------------------ d. repo update
+
+def git(root, *args, timeout=10):
+    return io.run(["git", "-C", root] + list(args), timeout=timeout, env=git_env())
+
+
+def repo_root(explicit):
+    if explicit:
+        rc, out, _ = io.run(["git", "-C", explicit, "rev-parse", "--show-toplevel"], timeout=5)
+        return os.path.realpath(out.strip()) if rc == 0 and out.strip() else None
+    root = io.project_root()
+    rc, _, _ = git(root, "rev-parse", "--show-toplevel")
+    return root if rc == 0 else None
+
+
+def main_branch(root):
+    branches = profile.load(root).get("mainBranches") or []
+    first = branches[0] if isinstance(branches, list) and branches else "main"
+    return first if isinstance(first, str) and first else "main"
+
+
+def step_repo(ck, root, act):
+    if not root:
+        return ck.add("d", SKIPPED, "not inside a git repo")
+    name = os.path.basename(root)
+    want = main_branch(root)
+    rc, out, _ = git(root, "symbolic-ref", "--short", "-q", "HEAD")
+    branch = out.strip() if rc == 0 else ""
+    if not branch:
+        return ck.add("d", SKIPPED, "%s: HEAD is detached; not pulling" % name)
+    if branch != want:
+        return ck.add("d", SKIPPED, "%s: on branch %s, not %s; not pulling (branches are never switched)"
+                      % (name, io.clean(branch, 80), io.clean(want, 80)))
+    rc, out, _ = git(root, "status", "--porcelain")
+    if rc != 0:
+        return ck.add("d", SKIPPED, "%s: git status failed" % name)
+    if out.strip():
+        return ck.add("d", SKIPPED, "%s: uncommitted or untracked changes; not pulling (your work is "
+                                    "never touched)" % name)
+    rc, out, _ = git(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if rc != 0:
+        return ck.add("d", SKIPPED, "%s: %s has no upstream branch" % (name, io.clean(want, 80)))
+    if not out.strip().endswith("/" + want):
+        return ck.add("d", SKIPPED, "%s: %s tracks %s, not a remote %s; not pulling"
+                      % (name, io.clean(want, 80), io.clean(out.strip(), 80), io.clean(want, 80)))
+    if not act:
+        return ck.add("d", WILL, "%s: `git pull --ff-only` on %s" % (name, io.clean(want, 80)))
+    _, before, _ = git(root, "rev-parse", "HEAD")
+    rc, _, _ = git(root, "fetch", "-q", timeout=GIT_TIMEOUT)
+    if rc == 0:  # a fast-forward would overwrite an ignored local file that upstream now tracks: skip
+        _, incoming, _ = git(root, "diff", "--name-only", "HEAD", "@{u}")
+        _, ignored, _ = git(root, "ls-files", "-o", "-i", "--exclude-standard")
+        if set(incoming.split("\n")) & set(ignored.split("\n")) - {""}:
+            return ck.add("d", SKIPPED, "%s: upstream now tracks a file you have locally (ignored); not "
+                                        "pulling, so it is not overwritten" % name)
+        rc, _, _ = git(root, "merge", "--ff-only", "-q", "@{u}", timeout=GIT_TIMEOUT)
+    if rc != 0:
+        return ck.add("d", SKIPPED, "%s: `git pull --ff-only` failed (diverged or offline); nothing changed"
+                      % name)
+    _, after, _ = git(root, "rev-parse", "HEAD")
+    if before.strip() == after.strip():
+        return ck.add("d", ALREADY, "%s: %s is up to date" % (name, io.clean(want, 80)))
+    return ck.add("d", DONE, "%s: pulled %s (fast-forward)" % (name, io.clean(want, 80)))
+
+
+# ------------------------------------------------------------------------- e. plugin freshness
+
+def registry_path():
+    return os.environ.get("HARNESS_INSTALLED_PLUGINS") or os.path.join(
+        os.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR") or os.path.join(os.path.expanduser("~"), ".claude", "plugins"),
+        "installed_plugins.json")
+
+
+def marketplace_name(plugin_root=None):
+    """<name> from .../plugins/cache/<name>/harness/<version>, else the harness@<name> key of
+    installed_plugins.json; None when neither names one."""
+    parts = os.path.normpath(plugin_root or PLUGIN_ROOT).split(os.sep)
+    if len(parts) >= 4 and parts[-2] == "harness" and parts[-4] == "cache" and NAME_RE.match(parts[-3]):
+        return parts[-3]
+    try:
+        with open(registry_path(), encoding="utf-8") as fh:
+            plugins = json.load(fh).get("plugins") or {}
+    except (OSError, ValueError, AttributeError):
+        return None
+    for key in plugins if isinstance(plugins, dict) else ():
+        name = str(key)[len("harness@"):] if str(key).startswith("harness@") else None
+        if name and NAME_RE.match(name):
+            return name
+    return None
+
+
+def read_bytes(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def git_clean_file(root, rel):
+    """True when `rel` is tracked and has no staged or unstaged change."""
+    rc, _, _ = git(root, "ls-files", "--error-unmatch", "--", rel)
+    if rc != 0:
+        return False
+    rc, out, _ = git(root, "status", "--porcelain", "--", rel)
+    return rc == 0 and not out.strip()
+
+
+def restore_settings(root, rel, before, was_clean):
+    """-> a note when the CLI changed the repo's settings file ("" when it did not)."""
+    path = os.path.join(root, rel)
+    if read_bytes(path) == before:
+        return ""
+    if before is None:
+        return "; the CLI created %s: review it before committing" % rel
+    if was_clean:
+        rc, _, _ = git(root, "checkout", "--", rel)
+        if rc == 0 and read_bytes(path) == before:
+            return "; put back %s (the CLI had rewritten it)" % rel
+    tmp = path + ".tmp-harness-bootstrap"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "wb") as fh:
+            fh.write(before)
+        os.replace(tmp, path)
+    except OSError:
+        return "; could not put back %s (the CLI rewrote it): restore it from git or your copy" % rel
+    return "; put back %s (the CLI had rewritten it)" % rel
+
+
+def step_plugin(ck, root, act):
+    if ck.state("a") != ALREADY:
+        return ck.add("e", SKIPPED, "needs the GitHub login (a)")
+    if ck.state("b") not in (ALREADY, DONE):
+        return ck.add("e", SKIPPED, "needs access to the plugin repo (b)")
+    if not shutil.which("claude"):
+        return ck.add("e", SKIPPED, "the `claude` CLI is not on PATH; Claude Code updates the plugin "
+                                    "itself at start-up")
+    mkt = marketplace_name()
+    if not mkt:
+        return ck.add("e", SKIPPED, "not running from an installed copy of the plugin (no marketplace name)")
+    plugin = "harness@%s" % mkt
+    if not act:
+        return ck.add("e", WILL, "update marketplace %s and %s (project scope)" % (mkt, plugin))
+    rel = os.path.join(".claude", "settings.json")
+    before = read_bytes(os.path.join(root, rel)) if root else None
+    was_clean = bool(root) and before is not None and git_clean_file(root, rel)
+    rc, _, _ = io.run(["claude", "plugin", "marketplace", "update", mkt], timeout=CLAUDE_TIMEOUT)
+    note = ""
+    if rc == 0:
+        rc, _, _ = io.run(["claude", "plugin", "update", plugin, "--scope", "project"],
+                          cwd=root or None, timeout=CLAUDE_TIMEOUT)
+    if root:
+        note = restore_settings(root, rel, before, was_clean)
+    if rc != 0:
+        return ck.add("e", SKIPPED, "`claude plugin` update failed (exit %s); Claude Code retries at "
+                                    "start-up%s" % (rc, note))
+    return ck.add("e", DONE, "updated %s; restart Claude Code to apply%s" % (plugin, note))
+
+
+# ------------------------------------------------------------------------------ f. settings
+
+def step_settings(ck, root):
+    args = [sys.executable, os.path.join(BIN, "harness-setup")] + (["--root", root] if root else [])
+    rc, out, _ = io.run(args, timeout=30)
+    if rc != 0:
+        return ck.add("f", NEEDS, "`harness-setup` could not read your ~/.claude/settings.json; run "
+                                  "`harness-setup` to see why")
+    allow = "WARNING:" in out
+    if "Dry run: nothing written" in out or allow:
+        return ck.add("f", NEEDS, "%s: %s%s (in the terminal version of Claude Code you can also type "
+                      "`! harness-setup --write` at the prompt)"
+                      % (TERMINAL, SETUP_CMD,
+                         " (add `--accept-allow` only if you agree to the allow lines it shows)" if allow else ""))
+    return ck.add("f", ALREADY, "your settings are set (auto mode, status line)")
+
+
+# --------------------------------------------------------------------------------- g. stats
+
+def step_stats(ck):
+    rc, out, _ = io.run([sys.executable, os.path.join(BIN, "harness-report"), "status"], timeout=15)
+    m = re.search(r"consent (yes|no|stale)\b", out or "") if rc == 0 else None
+    if not m:
+        return ck.add("g", SKIPPED, "stats status unavailable")
+    if m.group(1) == "yes":
+        return ck.add("g", ALREADY, "you share anonymous counts")
+    return ck.add("g", NEEDS, "optional, to share anonymous counts (consent %s), %s: %s (in the terminal "
+                  "version of Claude Code you can also type `! harness-report consent --yes` at the prompt)"
+                  % (m.group(1), TERMINAL, CONSENT_CMD))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="harness-bootstrap",
+                                 description="Do the harness setup steps that need no human (dry run by default).")
+    ap.add_argument("--yes", action="store_true", help="act (default: dry run, read-only checks)")
+    ap.add_argument("--root", default=None, help="the repo (default: the current project)")
+    a = ap.parse_args(argv)
+    act = a.yes
+    root = repo_root(a.root)
+    ck = Checklist()
+    login = step_login(ck)
+    if login:
+        step_access(ck, login, stats.upstream_repo(), act)
+        step_setup_git(ck, act)
+    else:
+        ck.add("b", SKIPPED, "needs the GitHub login (a)")
+        ck.add("c", SKIPPED, "needs the GitHub login (a)")
+    step_repo(ck, root, act)
+    step_plugin(ck, root, act)
+    step_settings(ck, root)
+    step_stats(ck)
+    print("harness-bootstrap %s" % ("(acting: --yes)" if act else "(dry run: nothing changed)"))
+    print(ck.render())
+    if not act and any(state == WILL for _, state, _ in ck.rows):
+        print("Run `harness-bootstrap --yes` to do the WILL DO steps.")
+    if any(state == NEEDS for _, state, _ in ck.rows):
+        print("NEEDS YOU lines are yours to do; Claude does not do them.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        errors.record("harness-bootstrap", exc)
+        print("harness-bootstrap crashed (%s); logged for /harness:report" % exc.__class__.__name__,
+              file=sys.stderr)
+        sys.exit(1)

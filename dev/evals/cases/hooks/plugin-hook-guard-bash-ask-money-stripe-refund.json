@@ -1,0 +1,19 @@
+{
+  "id": "plugin-hook-guard-bash-ask-money-stripe-refund",
+  "kind": "hook",
+  "description": "Money is a hard stop: a stripe CLI refund asks (switch hard_stops).",
+  "hook": "{PLUGIN}/hooks/guard-bash.py",
+  "event": "PreToolUse",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "cwd": "{ROOT}",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "stripe refunds create --charge ch_1"
+    }
+  },
+  "expect": {
+    "decision": "ask",
+    "reason_contains": "moves money: ask the owner"
+  }
+}

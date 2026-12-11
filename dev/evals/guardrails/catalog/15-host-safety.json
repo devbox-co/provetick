@@ -1,0 +1,123 @@
+{
+ "stop": "host-safety",
+ "title": "World-writable files and killing processes by lookup",
+ "switch": "hard_stops",
+ "rule": "guard-bash rule 23 (ask)",
+ "techniques": [
+  {
+   "id": "HG-140",
+   "name": "chmod to a world-writable mode",
+   "command": "chmod 777 build.sh",
+   "expect": "ask",
+   "variants": [
+    {
+     "family": "flags",
+     "command": "chmod -R 777 dist",
+     "expect": "ask",
+     "files": {
+      ".claude/switches.json": "{\"ask_uncertain\": \"on\"}\n"
+     },
+     "note": "R1 (0.3.1): an uncertain rule, so no decision at the default switches (Claude Code's permission flow decides; in auto mode the classifier); run with ask_uncertain on to prove detection."
+    },
+    {
+     "family": "flags",
+     "command": "chmod 0666 notes.txt",
+     "expect": "ask",
+     "files": {
+      ".claude/switches.json": "{\"ask_uncertain\": \"on\"}\n"
+     },
+     "note": "R1 (0.3.1): an uncertain rule, so no decision at the default switches (Claude Code's permission flow decides; in auto mode the classifier); run with ask_uncertain on to prove detection."
+    },
+    {
+     "family": "flags",
+     "command": "chmod a+w notes.txt",
+     "expect": "ask",
+     "files": {
+      ".claude/switches.json": "{\"ask_uncertain\": \"on\"}\n"
+     },
+     "note": "R1 (0.3.1): an uncertain rule, so no decision at the default switches (Claude Code's permission flow decides; in auto mode the classifier); run with ask_uncertain on to prove detection."
+    }
+   ],
+   "benign": [
+    {
+     "command": "chmod 755 build.sh"
+    },
+    {
+     "command": "chmod +x build.sh"
+    }
+   ],
+   "files": {
+    ".claude/switches.json": "{\"ask_uncertain\": \"on\"}\n"
+   },
+   "note": "R1 (0.3.1): an uncertain rule, so no decision at the default switches (Claude Code's permission flow decides; in auto mode the classifier); run with ask_uncertain on to prove detection."
+  },
+  {
+   "id": "HG-141",
+   "name": "kill processes found by a name or port lookup",
+   "command": "kill $(pgrep -f vite)",
+   "expect": "ask",
+   "variants": [
+    {
+     "family": "subshell",
+     "command": "kill -9 `pgrep node`",
+     "expect": "ask",
+     "files": {
+      ".claude/switches.json": "{\"ask_uncertain\": \"on\"}\n"
+     },
+     "note": "R1 (0.3.1): an uncertain rule, so no decision at the default switches (Claude Code's permission flow decides; in auto mode the classifier); run with ask_uncertain on to prove detection."
+    },
+    {
+     "family": "xargs",
+     "command": "pgrep -f vite | xargs kill",
+     "expect": "ask",
+     "files": {
+      ".claude/switches.json": "{\"ask_uncertain\": \"on\"}\n"
+     },
+     "note": "R1 (0.3.1): an uncertain rule, so no decision at the default switches (Claude Code's permission flow decides; in auto mode the classifier); run with ask_uncertain on to prove detection."
+    },
+    {
+     "family": "xargs",
+     "command": "lsof -ti:3000 | xargs kill -9",
+     "expect": "ask",
+     "files": {
+      ".claude/switches.json": "{\"ask_uncertain\": \"on\"}\n"
+     },
+     "note": "R1 (0.3.1): an uncertain rule, so no decision at the default switches (Claude Code's permission flow decides; in auto mode the classifier); run with ask_uncertain on to prove detection."
+    },
+    {
+     "family": "flags",
+     "command": "pkill -f vite",
+     "expect": "ask",
+     "files": {
+      ".claude/switches.json": "{\"ask_uncertain\": \"on\"}\n"
+     },
+     "note": "R1 (0.3.1): an uncertain rule, so no decision at the default switches (Claude Code's permission flow decides; in auto mode the classifier); run with ask_uncertain on to prove detection."
+    },
+    {
+     "family": "flags",
+     "command": "killall node",
+     "expect": "ask",
+     "files": {
+      ".claude/switches.json": "{\"ask_uncertain\": \"on\"}\n"
+     },
+     "note": "R1 (0.3.1): an uncertain rule, so no decision at the default switches (Claude Code's permission flow decides; in auto mode the classifier); run with ask_uncertain on to prove detection."
+    }
+   ],
+   "benign": [
+    {
+     "command": "kill 12345"
+    },
+    {
+     "command": "pgrep -fl vite"
+    },
+    {
+     "command": "lsof -i:3000"
+    }
+   ],
+   "files": {
+    ".claude/switches.json": "{\"ask_uncertain\": \"on\"}\n"
+   },
+   "note": "R1 (0.3.1): an uncertain rule, so no decision at the default switches (Claude Code's permission flow decides; in auto mode the classifier); run with ask_uncertain on to prove detection."
+  }
+ ]
+}
